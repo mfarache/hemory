@@ -93,3 +93,95 @@ test "search scales over a few thousand entries and stays deterministic" {
     assert c.len() == 5
     for hit in c { assert hit.id != "e7" }
 }
+
+priv fn full(id: str, n: u64) -> Entry {
+    Entry {
+        id: id.clone(), rev: n, what: "Café über ${n}: a memory long enough that it cannot be stored inline anywhere".clone(), why: "because of reason ${n}".clone(),
+        kind: "dead_end", topic: "some-topic", source: "docs/a file.md", scope: "repo:github.com/acme/widget",
+        at: "2026-12-27T09:24:55.225617Z", agent: "Devin", session: "s-1234",
+    }
+}
+
+priv fn same(a: Entry, b: Entry) -> bool { std.json.encode(a) == std.json.encode(b) }
+
+test "an entry comes back with every field unchanged, before and after a replace" {
+    let idx = Index.new()
+    idx.upsert(full("abc", 1))
+    idx.upsert(Entry { id: "min", rev: 1, what: "x", scope: "global", at: "" })
+    assert same(idx.get("abc") ?? fail std.NotFound {}, full("abc", 1))
+    assert same(idx.get("min") ?? fail std.NotFound {}, Entry { id: "min", rev: 1, what: "x", scope: "global", at: "" })
+    idx.upsert(full("abc", 2))
+    assert same(idx.get("abc") ?? fail std.NotFound {}, full("abc", 2))
+    assert idx.len() == 2
+}
+
+test "entries are listed oldest write first, so a replaced one moves to the end" {
+    let idx = make()
+    idx.upsert(entry("a", "Use yarn for installs", ""))
+    let ids: Vec<str> = []
+    for e in idx.entries() { ids.push(e.id.clone()) }
+    assert ids == ["b", "c", "a"]
+}
+
+test "many replaces and removals leave search consistent" {
+    let idx = Index.new()
+    for i in 0..400 { idx.upsert(entry("e$i", "shared words plus marker${i}x", "")) }
+    for i in 0..400 {
+        if i % 3 == 0 { idx.upsert(entry("e$i", "shared words plus changed${i}x", "")) }
+        if i % 5 == 0 { assert idx.remove("e$i") }
+    }
+    assert idx.len() == 320
+    assert idx.search("marker3x", 5).is_empty()
+    assert idx.search("changed5x", 5).is_empty()
+    assert idx.search("marker5x", 5).is_empty()
+    let changed = idx.search("changed3x", 5)
+    assert changed.len() == 1 && changed[0].id == "e3"
+    let kept = idx.search("marker7x", 5)
+    assert kept.len() == 1 && kept[0].id == "e7"
+    assert idx.search("shared", 50).len() == 50
+}
+
+priv fn crowded() -> Index {
+    let idx = Index.new()
+    idx.upsert(entry("old", "the flaky login test fails when build and deploy run together", ""))
+    for i in 0..5000 { idx.upsert(entry("n$i", "run the build test deploy step number${i}x", "")) }
+    idx
+}
+
+test "a duplicate is found among thousands of memories sharing its common words" {
+    let idx = crowded()
+    let s = idx.similar(entry("probe", "flaky login test fails during build and deploy", ""), 3)
+    assert s.len() > 0 && s[0].id == "old"
+}
+
+test "a duplicate is found when the new wording adds a word nobody used before" {
+    let idx = crowded()
+    let s = idx.similar(entry("probe", "flaky login test fails intermittently during build deploy", ""), 3)
+    assert s.len() > 0 && s[0].id == "old"
+}
+
+test "a memory made only of common words still gets hints, newest first" {
+    let idx = crowded()
+    let s = idx.similar(entry("probe", "build test deploy run", ""), 3)
+    assert s.len() == 3
+    assert s[0].id == "n4999"
+}
+
+test "similar never returns the entry itself" {
+    let idx = make()
+    let own = idx.get("a") ?? fail std.NotFound {}
+    for hit in idx.similar(own, 5) { assert hit.id != "a" }
+}
+
+test "an old memory made only of common words is still found by the words it shares" {
+    let idx = Index.new()
+    idx.upsert(entry("old", "build the cache before deploy", ""))
+    for i in 0..5000 {
+        idx.upsert(entry("b$i", "build step number${i}x", ""))
+        idx.upsert(entry("c$i", "cache step number${i}x", ""))
+        idx.upsert(entry("d$i", "deploy step number${i}x", ""))
+        idx.upsert(entry("f$i", "before step number${i}x", ""))
+    }
+    let s = idx.similar(entry("probe", "build the cache before deploy", ""), 3)
+    assert s.len() > 0 && s[0].id == "old"
+}

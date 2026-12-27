@@ -410,14 +410,16 @@ fn daemon_main(home: str) -> u8
         }
     }
     let st = State.new(home)
-    let reader = LogReader.open(lp)?
+    let reader = LogReader.open(lp)
     loop {
-        match reader.next() {
+        match reader.next()? {
             .Some(rec) => st.apply_record(move rec),
             .None => break,
         }
     }
     let stats = reader.finish(lp)?
+    // Loading leaves freed pages behind; give them back.
+    let _ = std.mem.trim_heap()
     st.damaged = stats.damaged
     st.written_end = stats.good_len
     st.synced_end = stats.good_len

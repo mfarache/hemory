@@ -1,22 +1,27 @@
 /// One scope's memories and the inverted index over them: BM25 ranking, updated in place.
 namespace memory
 
-@derive(Copy)
-struct Posting {
-    doc: u32
-    tf: u32
-}
-
 /// One search result: which entry, and how well it scored.
 pub struct Hit {
     pub id: str
     pub score: f64
 }
 
-/// One memory slot. Replaced entries keep their slot; forgotten ones stay as tombstones so
-/// every posting's doc number stays valid.
+/// One stored memory, packed to stay small: its own text in one buffer and the values many
+/// memories repeat as numbers into the scope's label table. A replaced or forgotten one is left
+/// behind dead, so doc numbers only grow: a higher number is a newer write.
 struct Doc {
-    entry: Entry
+    text: str  // id, what, why and date, end to end
+    id_end: u32
+    what_end: u32
+    why_end: u32
+    scope: u32
+    kind: u32
+    topic: u32
+    source: u32
+    agent: u32
+    session: u32
+    rev: u64
     alive: bool
 }
 
@@ -27,129 +32,184 @@ const B: f64 = 0.75
 const PREFIX_WEIGHT: f64 = 0.6
 /// How many vocabulary terms one missing query word may expand into.
 const PREFIX_LIMIT: u64 = 16
+/// How many memories a save compares itself with, and on how many of its words. This bounds what
+/// the duplicate hints cost however large the scope is.
+const SIMILAR_CANDIDATES: u64 = 1000
+const SIMILAR_TERMS: u64 = 24
+/// How far back a save made only of common words looks for memories sharing several of them.
+const SIMILAR_SCAN: u64 = 50_000
+/// A posting is one `u32`: the doc number above the term's weighted count in the low byte.
+const MAX_DOCS: u64 = 16_777_216
+const MAX_TF: u32 = 255
 
-/// The memories of one scope, indexed. Lengths, sequence numbers and scores live in flat arrays
-/// beside the entries, so scoring a posting touches only a few bytes per document.
+/// The memories of one scope, indexed.
 pub struct Index {
     docs: Vec<Doc>
     lens: Vec<u32>
-    seqs: Vec<u64>
     by_id: Map<str, u32>
-    postings: Map<str, Vec<Posting>>
+    // Term to postings, sorted by doc. Terms are never removed, so a term's position is its id.
+    terms: Map<str, Vec<u32>>
+    labels: Map<str, bool>
     n: u64
     total_len: u64
-    // Scratch for one search, reused so a search allocates only its result.
+    // Scratch, reused so that indexing and searching allocate little.
     scores: Vec<f64>
     touched: Vec<u32>
-    last_seq: u64
+    counts: Vec<u32>
+    seen: Vec<u32>
+    tokens: Vec<str>
 }
 
 pub fn Index.new() -> Index {
-    Index { docs: [], lens: [], seqs: [], by_id: Map.new(), postings: Map.new(), n: 0, total_len: 0, scores: [], touched: [], last_seq: 0 }
+    Index { docs: [], lens: [], by_id: Map.new(), terms: Map.new(), labels: Map.new(), n: 0, total_len: 0, scores: [], touched: [], counts: [], seen: [], tokens: [] }
 }
 
 /// How many live memories the scope holds.
 pub fn Index.len(idx: Index) -> u64 { idx.n }
 
-/// Appends `text`'s tokens `weight` times: a cheap field weight for BM25.
-fn push_weighted(mut out: Vec<str>, text: str, weight: u64) {
-    if text.is_empty() || weight == 0 { return }
-    let start = out.len()
-    tokenize(text, mut out)
-    let added = out.len() - start
-    for _ in 1..weight {
-        for i in 0..added { out.push(out[start + i].clone()) }
-    }
-}
-
-/// The weighted, sorted tokens of an entry: topic counts most, then what, then why, kind, source.
-fn field_tokens(e: Entry) -> Vec<str> {
-    let out: Vec<str> = []
-    push_weighted(mut out, e.topic, 3)
-    push_weighted(mut out, e.what, 2)
-    push_weighted(mut out, e.why, 1)
-    push_weighted(mut out, e.kind, 1)
-    push_weighted(mut out, e.source, 1)
-    out.sort()
-    out
-}
-
-/// Adds `toks` (sorted) to the postings for `doc`, run-length counting each term.
-fn add_postings(mut idx: Index, doc: u32, toks: [str]) {
-    let i: u64 = 0
-    while i < toks.len() {
-        let j = i + 1
-        while j < toks.len() && toks[j] == toks[i] { j += 1 }
-        idx.postings.push_entry(toks[i].clone(), Posting { doc, tf: (j - i).to_u32() })
-        i = j
-    }
-}
-
-/// Removes `doc` from the postings of every term in `toks` (sorted); empty terms leave the map.
-fn remove_postings(mut idx: Index, doc: u32, toks: [str]) {
-    let i: u64 = 0
-    while i < toks.len() {
-        let term = toks[i].clone()
-        let j = i + 1
-        while j < toks.len() && toks[j] == toks[i] { j += 1 }
-        let _ = idx.postings.modify(term.clone(), { mut list => list.retain { p => p.doc != doc } })
-        if idx.postings.get_view(term) is .Some(list) {
-            if list.is_empty() { let _ = idx.postings.remove(term) }
-        }
-        i = j
-    }
-}
-
-fn capped(n: u64) -> u32 {
-    if n > 4_000_000_000 { 4_000_000_000 } else { n.to_u32() }
-}
-
-/// Adds a new entry, or replaces the one with the same id in place.
-pub fn Index.upsert(mut idx: Index, move entry: Entry) {
-    idx.last_seq += 1
-    let seq = idx.last_seq
-    let id = entry.id.clone()
-    let toks = field_tokens(entry)
-    let new_len = capped(toks.len())
-    let existing = idx.by_id.lookup(id)
-    match existing {
-        .Some(found) => {
-            let d = found.to_u64()
-            let old_toks = field_tokens(idx.docs[d].entry)
-            remove_postings(mut idx, found, old_toks)
-            idx.total_len -= idx.lens[d].to_u64()
-            idx.docs[d].entry = move entry
-            idx.lens[d] = new_len
-            idx.seqs[d] = seq
-            idx.docs[d].alive = true
-            idx.total_len += new_len.to_u64()
-            add_postings(mut idx, found, toks)
-        }
+fn term_id(mut idx: Index, term: str) -> u64 {
+    match idx.terms.index_of_str_opt(term) {
+        .Some(found) => found
         .None => {
-            let d = capped(idx.docs.len())
-            idx.docs.push(Doc { entry: move entry, alive: true })
-            idx.lens.push(new_len)
-            idx.seqs.push(seq)
-            idx.scores.push(0.0)
-            idx.by_id.insert(id, d)
-            idx.n += 1
-            idx.total_len += new_len.to_u64()
-            add_postings(mut idx, d, toks)
+            idx.terms.insert(term.clone(), Vec.new<u32>())
+            idx.counts.push(0)
+            idx.terms.len() - 1
         }
     }
+}
+
+/// Counts `text`'s words `weight` times each: a cheap field weight for BM25. Answers the weighted
+/// number of words.
+fn count_field(mut idx: Index, text: str, weight: u32) -> u32 {
+    if text.is_empty() { return 0 }
+    let tokens = std.mem.take(mut idx.tokens)
+    tokens.clear()
+    tokenize(text, mut tokens)
+    for t in tokens {
+        let term = term_id(mut idx, t)
+        if idx.counts[term] == 0 { idx.seen.push(term.to_u32()) }
+        idx.counts[term] += weight
+    }
+    let total = tokens.len().to_u32() * weight
+    idx.tokens = move tokens
+    total
+}
+
+/// Leaves the ids of the entry's terms in `seen` and their weighted counts in `counts`: topic
+/// counts most, then what, then why, kind and source. Answers the entry's weighted length.
+fn count_terms(mut idx: Index, e: Entry) -> u32 {
+    idx.seen.clear()
+    count_field(mut idx, e.topic, 3) + count_field(mut idx, e.what, 2) + count_field(mut idx, e.why, 1)
+        + count_field(mut idx, e.kind, 1) + count_field(mut idx, e.source, 1)
+}
+
+/// Where `doc` is, or would go, in a list sorted by doc.
+fn position(list: [u32], doc: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = list.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if (list[mid] >> 8) < doc { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// `position`, starting at `from` and doubling its steps: cheap when walking two sorted lists.
+fn position_from(list: [u32], from: u64, doc: u32) -> u64 {
+    let step: u64 = 1
+    while from + step < list.len() && (list[from + step] >> 8) < doc { step *= 2 }
+    let lo = from + step / 2
+    lo + position(list[lo..std.num.min(from + step + 1, list.len())], doc)
+}
+
+fn label_id(mut idx: Index, label: str) -> u32 {
+    match idx.labels.index_of_str_opt(label) {
+        .Some(found) => found.to_u32()
+        .None => {
+            idx.labels.insert(label.clone(), true)
+            (idx.labels.len() - 1).to_u32()
+        }
+    }
+}
+
+fn pack(mut idx: Index, e: Entry) -> Doc {
+    let text = std.text.with_capacity(e.id.len() + e.what.len() + e.why.len() + e.at.len())
+    text.push(e.id)
+    let id_end = text.len().to_u32()
+    text.push(e.what)
+    let what_end = text.len().to_u32()
+    text.push(e.why)
+    let why_end = text.len().to_u32()
+    text.push(e.at)
+    Doc {
+        text, id_end, what_end, why_end, rev: e.rev, alive: true,
+        scope: label_id(mut idx, e.scope), kind: label_id(mut idx, e.kind), topic: label_id(mut idx, e.topic),
+        source: label_id(mut idx, e.source), agent: label_id(mut idx, e.agent), session: label_id(mut idx, e.session),
+    }
+}
+
+fn doc_id(idx: Index, d: u64) -> str { idx.docs[d].text[0..idx.docs[d].id_end.to_u64()].clone() }
+
+fn unpack(idx: Index, d: u64) -> Entry {
+    let labels = idx.labels.keys_view()
+    let text = idx.docs[d].text
+    let id_end = idx.docs[d].id_end.to_u64()
+    let what_end = idx.docs[d].what_end.to_u64()
+    let why_end = idx.docs[d].why_end.to_u64()
+    Entry {
+        id: text[0..id_end].clone(), rev: idx.docs[d].rev, what: text[id_end..what_end].clone(), why: text[what_end..why_end].clone(),
+        kind: labels[idx.docs[d].kind.to_u64()].clone(), topic: labels[idx.docs[d].topic.to_u64()].clone(),
+        source: labels[idx.docs[d].source.to_u64()].clone(), scope: labels[idx.docs[d].scope.to_u64()].clone(),
+        at: text[why_end..].clone(), agent: labels[idx.docs[d].agent.to_u64()].clone(), session: labels[idx.docs[d].session.to_u64()].clone(),
+    }
+}
+
+/// Takes doc `d` out of its terms' postings and leaves it dead.
+fn bury(mut idx: Index, d: u32) {
+    let at = d.to_u64()
+    let entry = unpack(idx, at)
+    let _ = count_terms(mut idx, entry)
+    for term in idx.seen {
+        idx.terms.with_value_mut(term.to_u64(), { mut list =>
+            let i = position(list.view_of(), d)
+            if i < list.len() && (list[i] >> 8) == d { let _ = list.remove_copy(i) ?? 0 }
+        })
+        idx.counts[term.to_u64()] = 0
+    }
+    idx.total_len -= idx.lens[at].to_u64()
+    idx.lens[at] = 0
+    idx.docs[at].alive = false
+    idx.docs[at].text = ""
+    idx.n -= 1
+}
+
+/// Adds a new entry, or replaces the one with the same id.
+pub fn Index.upsert(mut idx: Index, move entry: Entry) {
+    let existing = idx.by_id.lookup(entry.id)
+    if existing is .Some(old) { bury(mut idx, old) }
+    let next = idx.docs.len()
+    assert next < MAX_DOCS
+    let d = next.to_u32()
+    let len = count_terms(mut idx, entry)
+    for term in idx.seen {
+        let tf = std.num.min(idx.counts[term.to_u64()], MAX_TF)
+        idx.terms.push_at(term.to_u64(), (d << 8) | tf)
+        idx.counts[term.to_u64()] = 0
+    }
+    let doc = pack(mut idx, entry)
+    idx.docs.push(move doc)
+    idx.lens.push(len)
+    idx.scores.push(0.0)
+    idx.by_id.insert(entry.id.clone(), d)
+    idx.n += 1
+    idx.total_len += len.to_u64()
 }
 
 /// Forgets the entry with `id`; `false` when there was none.
 pub fn Index.remove(mut idx: Index, id: str) -> bool {
     match idx.by_id.lookup(id) {
-        .Some(found) => {
-            let d = found.to_u64()
-            let old_toks = field_tokens(idx.docs[d].entry)
-            remove_postings(mut idx, found, old_toks)
-            idx.docs[d].alive = false
-            idx.total_len -= idx.lens[d].to_u64()
-            idx.lens[d] = 0
-            idx.n -= 1
+        .Some(d) => {
+            bury(mut idx, d)
             let _ = idx.by_id.remove(id)
             true
         }
@@ -160,75 +220,76 @@ pub fn Index.remove(mut idx: Index, id: str) -> bool {
 /// The entry with `id`, if it is still alive.
 pub fn Index.get(idx: Index, id: str) -> Option<Entry> {
     match idx.by_id.lookup(id) {
-        .Some(d) => {
-            let doc = idx.docs[d.to_u64()]
-            if doc.alive { .Some(doc.entry.clone()) } else { .None }
-        }
+        .Some(d) => .Some(unpack(idx, d.to_u64()))
         .None => .None
     }
 }
 
-/// Every live entry in the scope, in the order they were first written.
+/// Every live entry in the scope, the least recently written first.
 pub fn Index.entries(idx: Index) -> Vec<Entry> {
     let out: Vec<Entry> = []
-    for doc in idx.docs {
-        if doc.alive { out.push(doc.entry.clone()) }
+    for d in 0..idx.docs.len() {
+        if idx.docs[d].alive { out.push(unpack(idx, d)) }
     }
     out
 }
 
-/// The revision of `id`, if it is alive. Cheaper than cloning the entry.
+/// The revision of `id`, if it is alive. Cheaper than rebuilding the entry.
 pub fn Index.revision(idx: Index, id: str) -> Option<u64> {
     match idx.by_id.lookup(id) {
-        .Some(d) => {
-            let doc = idx.docs[d.to_u64()]
-            if doc.alive { .Some(doc.entry.rev) } else { .None }
-        }
+        .Some(d) => .Some(idx.docs[d.to_u64()].rev)
         .None => .None
     }
 }
 
-/// BM25 inverse document frequency over `n` live documents, one of which is `df` documents long.
+/// BM25 inverse document frequency of a term in `df` of `n` live documents.
 fn idf(n: u64, df: u64) -> f64 {
     let nf = n.to_f64()
     let df_f = df.to_f64()
     std.f64.ln(1.0 + (nf - df_f + 0.5) / (df_f + 0.5))
 }
 
+fn bm25(tf: u32, len: u32, idf_v: f64, avg: f64, weight: f64) -> f64 {
+    let f = tf.to_f64()
+    idf_v * (f * (K1 + 1.0)) / (f + K1 * (1.0 - B + B * len.to_f64() / avg)) * weight
+}
+
 /// Adds the BM25 contribution of `list` to the scratch scores.
-fn score_list(list: view Vec<Posting>, lens: [u32], mut scores: Vec<f64>, mut touched: Vec<u32>, idf_v: f64, avg: f64, weight: f64) {
-    let k1 = K1
-    let b = B
+fn score_list(list: view Vec<u32>, lens: [u32], mut scores: Vec<f64>, mut touched: Vec<u32>, idf_v: f64, avg: f64, weight: f64) {
     for p in list {
-        let tf = p.tf.to_f64()
-        let dl = lens[p.doc.to_u64()].to_f64()
-        let s = idf_v * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avg)) * weight
-        if scores[p.doc.to_u64()] == 0.0 { touched.push(p.doc) }
-        scores[p.doc.to_u64()] += s
+        let d = p >> 8
+        let at = d.to_u64()
+        if scores[at] == 0.0 { touched.push(d) }
+        scores[at] += bm25(p & MAX_TF, lens[at], idf_v, avg, weight)
     }
 }
 
 /// Scores one term in the scratch state.
 fn score_term(mut idx: Index, term: str, weight: f64, avg: f64) {
-    match idx.postings.get_view(term) {
+    match idx.terms.get_view_str(term) {
         .Some(list) => {
-            let df = list.len()
-            let idf_v = idf(idx.n, df)
+            if list.is_empty() { return }
+            let idf_v = idf(idx.n, list.len())
             score_list(list, idx.lens.view_of(), mut idx.scores, mut idx.touched, idf_v, avg, weight)
         }
         .None => ()
     }
 }
 
-/// Expands query terms that matched nothing into vocabulary terms they are a prefix of.
+/// Expands query terms that match nothing into vocabulary terms they are a prefix of.
 fn prefix_terms(idx: Index, terms: [str]) -> Vec<(str, f64)> {
     let extra: Vec<(str, f64)> = []
+    let keys = idx.terms.keys_view()
+    let lists = idx.terms.values_view()
     for t in terms {
-        if idx.postings.contains(t) || t.len() < 2 { continue }
+        if t.len() < 2 { continue }
+        if idx.terms.get_view_str(t) is .Some(list) {
+            if !list.is_empty() { continue }
+        }
         let count: u64 = 0
-        for key in idx.postings.keys_view() {
-            if key.len() > t.len() && key.starts_with(t) {
-                extra.push((key.clone(), PREFIX_WEIGHT))
+        for i in 0..keys.len() {
+            if keys[i].len() > t.len() && keys[i].starts_with(t) && !lists[i].is_empty() {
+                extra.push((keys[i].clone(), PREFIX_WEIGHT))
                 count += 1
                 if count >= PREFIX_LIMIT { break }
             }
@@ -240,58 +301,40 @@ fn prefix_terms(idx: Index, terms: [str]) -> Vec<(str, f64)> {
 @derive(Copy)
 struct Ranked {
     score: f64
-    seq: u64
     doc: u32
 }
 
-/// Whether `a` ranks before `b`: higher score, then more recently written, then lower doc.
+/// Whether `a` ranks before `b`: higher score, then more recently written.
 fn better(a: Ranked, b: Ranked) -> bool {
     if a.score != b.score { return a.score > b.score }
-    if a.seq != b.seq { return a.seq > b.seq }
-    a.doc < b.doc
+    a.doc > b.doc
 }
 
 /// Keeps `best` sorted best-first and no longer than `limit`, inserting `r` when it belongs.
 /// This is cheaper than sorting every match: a search touches thousands of docs for five results.
 fn keep_best(mut best: Vec<Ranked>, r: Ranked, limit: u64) {
-    if limit == 0 { return }
     let len = best.len()
     if len >= limit && !better(r, best[len - 1]) { return }
-    let pos = len
-    let i: u64 = 0
-    while i < len {
-        if better(r, best[i]) {
-            pos = i
-            break
-        }
-        i += 1
+    if len < limit { best.push(r) }
+    let i = best.len() - 1
+    while i > 0 && better(r, best[i - 1]) {
+        best[i] = best[i - 1]
+        i -= 1
     }
-    if pos == len {
-        if len < limit { best.push(r) }
-        return
-    }
-    if len < limit {
-        best.push(r)
-        let j = len
-        while j > pos {
-            best[j] = best[j - 1]
-            j -= 1
-        }
-        best[pos] = r
-    } else {
-        let j = len - 1
-        while j > pos {
-            best[j] = best[j - 1]
-            j -= 1
-        }
-        best[pos] = r
-    }
+    best[i] = r
 }
 
-/// Turns the best ranked docs into hits.
-fn hits_of(idx: Index, best: Vec<Ranked>) -> Vec<Hit> {
+/// Ranks the scored docs, leaving out `skip`, and resets the scratch scores.
+fn take_best(mut idx: Index, limit: u64, skip: Option<u32>) -> Vec<Hit> {
+    let best: Vec<Ranked> = []
+    for d in idx.touched {
+        let at = d.to_u64()
+        if !(skip is .Some(s) && s == d) { keep_best(mut best, Ranked { score: idx.scores[at], doc: d }, limit) }
+        idx.scores[at] = 0.0
+    }
+    idx.touched.clear()
     let out: Vec<Hit> = []
-    for r in best { out.push(Hit { id: idx.docs[r.doc.to_u64()].entry.id.clone(), score: r.score }) }
+    for r in best { out.push(Hit { id: doc_id(idx, r.doc.to_u64()), score: r.score }) }
     out
 }
 
@@ -306,43 +349,85 @@ pub fn Index.search(mut idx: Index, query: str, limit: u64) -> Vec<Hit> {
         let extra = prefix_terms(idx, terms)
         for pair in extra { score_term(mut idx, pair.0, pair.1, avg) }
     }
-    let best: Vec<Ranked> = []
-    for d in idx.touched {
-        let doc = d.to_u64()
-        keep_best(mut best, Ranked { score: idx.scores[doc], seq: idx.seqs[doc], doc: d }, limit)
-        idx.scores[doc] = 0.0
-    }
-    idx.touched.clear()
-    hits_of(idx, best)
+    take_best(mut idx, limit, .None)
 }
 
 /// The most recently written memories in the scope, newest first.
 pub fn Index.recent(idx: Index, limit: u64) -> Vec<Hit> {
-    if limit == 0 || idx.n == 0 { return [] }
-    let best: Vec<Ranked> = []
-    for d in 0..idx.docs.len() {
-        if idx.docs[d].alive {
-            keep_best(mut best, Ranked { score: 0.0, seq: idx.seqs[d], doc: d.to_u32() }, limit)
-        }
+    let out: Vec<Hit> = []
+    let d = idx.docs.len()
+    while d > 0 && out.len() < limit {
+        d -= 1
+        if idx.docs[d].alive { out.push(Hit { id: doc_id(idx, d), score: 0.0 }) }
     }
-    hits_of(idx, best)
+    out
 }
 
-/// The id of an entry whose text shares the most terms with `entry`, for duplicate hints.
+/// Marks `d` as a duplicate candidate, with a tiny score; `false` when it already is one.
+fn mark(mut scores: Vec<f64>, mut touched: Vec<u32>, d: u32) -> bool {
+    if scores[d.to_u64()] != 0.0 { return false }
+    scores[d.to_u64()] = 1.0e-12
+    touched.push(d)
+    true
+}
+
+/// The docs holding the rarest word and as many of the next rarest as still leave some, until
+/// they are no more than `enough`.
+fn sharing_most(lists: [Vec<u32>], rare: Vec<(u64, u64)>, enough: u64) -> Vec<u32> {
+    let first = lists[rare[0].1].view_of()
+    let shared: Vec<u32> = [p >> 8 for p in first[first.len() - std.num.min(first.len(), SIMILAR_SCAN)..first.len()]]
+    for i in 1..rare.len() {
+        if shared.len() <= enough { break }
+        let list = lists[rare[i].1].view_of()
+        let both: Vec<u32> = []
+        let at: u64 = 0
+        for d in shared {
+            at = position_from(list, at, d)
+            if at < list.len() && (list[at] >> 8) == d { both.push(d) }
+        }
+        if !both.is_empty() { shared = move both }
+    }
+    shared
+}
+
+/// Memories that may say the same as `entry`, for duplicate hints: a bounded set of candidates
+/// ranked on all of its words. Candidates are the newest memories holding its rarest words; when
+/// even the rarest is everywhere, older ones sharing several of them are added first.
 pub fn Index.similar(mut idx: Index, entry: Entry, limit: u64) -> Vec<Hit> {
     if limit == 0 || idx.n == 0 { return [] }
-    let terms = query_terms("${entry.topic} ${entry.what}")
-    if terms.is_empty() { return [] }
-    let avg = idx.total_len.to_f64() / idx.n.to_f64()
-    for t in terms { score_term(mut idx, t, 1.0, avg) }
-    let best: Vec<Ranked> = []
-    for d in idx.touched {
-        let doc = d.to_u64()
-        if idx.docs[doc].alive && idx.docs[doc].entry.id != entry.id {
-            keep_best(mut best, Ranked { score: idx.scores[doc], seq: idx.seqs[doc], doc: d }, limit)
+    let lists = idx.terms.values_view()
+    let rare: Vec<(u64, u64)> = []  // how many memories hold the term, and its id
+    for t in query_terms("${entry.topic} ${entry.what}") {
+        if idx.terms.index_of_str_opt(t) is .Some(term) {
+            if !lists[term].is_empty() { rare.push((lists[term].len(), term)) }
         }
-        idx.scores[doc] = 0.0
     }
-    idx.touched.clear()
-    hits_of(idx, best)
+    rare.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else if a.1 < b.1 { .Less } else { .Greater } }
+    rare.truncate(SIMILAR_TERMS)
+    let budget = SIMILAR_CANDIDATES
+    if !rare.is_empty() && rare[0].0 > budget {
+        let shared = sharing_most(lists, rare, budget / 2)
+        for i in shared.len() - std.num.min(shared.len(), budget / 2)..shared.len() {
+            if mark(mut idx.scores, mut idx.touched, shared[i]) { budget -= 1 }
+        }
+    }
+    for pair in rare {
+        let take = std.num.min(pair.0, budget)
+        for i in pair.0 - take..pair.0 {
+            if mark(mut idx.scores, mut idx.touched, lists[pair.1][i] >> 8) { budget -= 1 }
+        }
+        if budget == 0 { break }
+    }
+    let avg = idx.total_len.to_f64() / idx.n.to_f64()
+    for pair in rare {
+        let idf_v = idf(idx.n, pair.0)
+        let list = lists[pair.1].view_of()
+        for d in idx.touched {
+            let i = position(list, d)
+            if i < list.len() && (list[i] >> 8) == d {
+                idx.scores[d.to_u64()] += bm25(list[i] & MAX_TF, idx.lens[d.to_u64()], idf_v, avg, 1.0)
+            }
+        }
+    }
+    take_best(mut idx, limit, idx.by_id.lookup(entry.id))
 }

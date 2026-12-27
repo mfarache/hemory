@@ -4,60 +4,44 @@ namespace memory
 
 /// Appends the tokens of `text` to `out`.
 pub fn tokenize(text: str, mut out: Vec<str>) {
-    let cur = ""
-    // 0: nothing, 1: lower or digit, 2: upper
-    let prev: u8 = 0
+    let start: u64 = 0
+    let open = false
+    // Whether the open token has a letter to lowercase, and whether its last one was lower or a digit.
+    let cased = false
+    let low = false
     let i: u64 = 0
     let n = text.len()
     while i < n {
         let b = text.byte(i)
-        if b < 0x80 {
-            let upper = b >= 'A' && b <= 'Z'
-            let lower = b >= 'a' && b <= 'z'
-            let digit = b >= '0' && b <= '9'
-            if upper || lower || digit {
-                let cls: u8 = if upper { 2 } else { 1 }
-                if prev == 1 && cls == 2 {
-                    if cur.len() > 0 {
-                        out.push(cur)
-                        cur = ""
-                    }
-                }
-                cur.push_byte((b | 32) & 127)
-                prev = cls
-            } else if cur.len() > 0 {
-                out.push(cur)
-                cur = ""
-                prev = 0
-            } else {
-                prev = 0
-            }
-            i += 1
-        } else {
+        let width: u64 = 1
+        let upper = b >= 'A' && b <= 'Z'
+        let word = upper || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if b >= 0x80 {
             let d = std.text.decode_char(text, i)
-            let c = d.c
-            if std.text.is_alphanumeric(c) {
-                let lowered = std.text.lower_char(c)
-                let cls: u8 = if c == lowered { 1 } else { 2 }
-                if prev == 1 && cls == 2 {
-                    if cur.len() > 0 {
-                        out.push(cur)
-                        cur = ""
-                    }
-                }
-                std.text.push_char(mut cur, lowered)
-                prev = cls
-            } else if cur.len() > 0 {
-                out.push(cur)
-                cur = ""
-                prev = 0
-            } else {
-                prev = 0
-            }
-            i += d.len
+            width = d.len
+            word = std.text.is_alphanumeric(d.c)
+            upper = word && std.text.lower_char(d.c) != d.c
         }
+        if open && (!word || (upper && low)) {
+            push_token(text[start..i].clone(), cased, mut out)
+            open = false
+        }
+        if word {
+            if !open {
+                start = i
+                open = true
+                cased = false
+            }
+            if upper { cased = true }
+            low = !upper
+        }
+        i += width
     }
-    if cur.len() > 0 { out.push(cur) }
+    if open { push_token(text[start..n].clone(), cased, mut out) }
+}
+
+fn push_token(move token: str, cased: bool, mut out: Vec<str>) {
+    if cased { out.push(std.text.lower(token)) } else { out.push(move token) }
 }
 
 const STOPWORDS: [str; 46] = [

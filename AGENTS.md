@@ -79,9 +79,14 @@ fetches `mcp`, `mcp.stdio` and `jsonrpc` (pinned in `package.lock`).
 - `Channel`, `Sink`, `Waker` and `Fd` are linear and cannot be moved into a `fork`: the writer
   borrows them and `daemon_main` releases them with `defer`.
 - `std.sys.Env` is not reachable from a forked task; `socket_path` reads no environment.
-- `keep_best` in `index.blood` keeps top-k without sorting every match; `lens`, `seqs`, `scores`
-  are flat arrays beside `docs` so scoring a posting touches few cache lines. Re-run the bench
-  after touching search; the p99 at 100,000 was 12 ms before that layout and 6 ms after.
+- `index.blood` packs each entry's text into one string and interns repeated fields, and a
+  posting is one `u32` (doc above, count in the low byte). Doc numbers only grow (a replace takes
+  a new one), which keeps postings sorted and makes "newer" mean "higher". Keep both properties.
+- Remove from a `Vec` of plain values with `remove_copy`; `try_remove` and `remove` move one item
+  at a time and made forget several times slower at 1,000,000 memories.
+- `similar` runs on every save, on the thread that answers recalls. Keep its work bounded
+  (`SIMILAR_CANDIDATES`, `SIMILAR_SCAN`), and check hint quality as well as time when changing it.
+- Measure before and after with `hemory bench`, several runs: p99 varies a few times between runs.
 - The tokenizer splits `camelCase` but not letter/digit runs, so `topic7` and `sha256` are single
   tokens. The prefix fallback runs only for query words absent from the vocabulary.
 - `blood lint` must stay at 0 findings; `blood lint --fix` handles most `needless_clone` advice.

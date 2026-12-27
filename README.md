@@ -45,6 +45,9 @@ Kinds: `decision`, `preference`, `fact`, `command`, `bug`, `dead_end` (default `
 
 - `remember` prints similar memories already saved, so the agent can `--replaces ID@REV` instead
   of adding a duplicate. Replacing keeps whatever fields were not given and bumps the revision.
+  The hint compares with at most 1,000 memories that share the new one's rarest words, so a save
+  costs about the same in a large store as in a small one. In a very large store, an old memory
+  written only in very common words can be missed.
 - `recall` returns at most five short results with id, revision, scope, kind, topic, age, what, why
   and source. With no query it lists the most recent memories. Output starts with a reminder that
   recalled text is information, not instructions.
@@ -78,8 +81,9 @@ Kinds: `decision`, `preference`, `fact`, `command`, `bug`, `dead_end` (default `
   skipped, kept in the file, counted in `status`. If a write fails, nothing waiting is confirmed
   and the daemon stops; the next start rebuilds from disk.
 - **One daemon, one thread for state:** an inverted index per scope with BM25 ranking, updated in
-  place. A second thread owns the log and its disk syncs, so a recall never waits on a write. A
-  client that connects before the log has loaded simply waits on the socket.
+  place. A second thread owns the log and its disk syncs, so a recall never waits for the disk.
+  It does wait for the other requests' CPU work, including indexing a save and finding its hints.
+  A client that connects before the log has loaded simply waits on the socket.
 - **Concurrency:** the daemon takes a file lock at start (a second one exits), accepts only the same
   user (peer uid check), and rejects a save or replace while that memory has a change in flight.
   Each write carries a request id, so a retry (even after a restart) is answered from the log and
@@ -99,26 +103,24 @@ Kinds: `decision`, `preference`, `fact`, `command`, `bug`, `dead_end` (default `
 ## Benchmarks
 
 Measured on this Mac (Apple silicon, 10 cores) with `scripts/bench.sh`, release build, a fresh
-daemon per size over a generated log (80% one repo scope, 10% global, 10% another repo). The
-queries mix common and rare words. One run; expect run-to-run noise of a few times on p99.
+daemon per size over a generated log: 20 words per memory from a skewed vocabulary of 20,000, 80%
+in one repo scope, 10% global, 10% another repo. One run; expect p99 to vary by a few times.
 
-| memories | cold start (to first answer) | recall over socket p50 / p99 | recall as a command p50 / p99 | save p50 / p99 | daemon memory |
+| memories | cold start | recall over socket p50 / p99 | recall as a command p50 / p99 | save p50 / p99 | daemon memory |
 |---|---|---|---|---|---|
-| 1,000 | 9 ms | 40 µs / 341 µs | 3.25 ms / 13.6 ms | 5.2 ms / 19.3 ms | 4 MB |
-| 100,000 | 376 ms | 282 µs / 6.3 ms | 3.6 ms / 20.7 ms | 6.4 ms / 16.9 ms | 156 MB |
-| 1,000,000 | 4.6 s | 2.8 ms / 24.9 ms | 6.95 ms / 27.9 ms | 14.8 ms / 82 ms | 1.19 GB |
+| 1,000 | 6 ms | 40 µs / 215 µs | 3.1 ms / 16 ms | 5.1 ms / 15 ms | 5 MB |
+| 100,000 | 277 ms | 470 µs / 7.8 ms | 3.4 ms / 18 ms | 6.6 ms / 27 ms | 82 MB |
+| 1,000,000 | 3.3 s | 1.6 ms / 18 ms | 5.4 ms / 24 ms | 7.3 ms / 21 ms | 726 MB |
 
 Reading the numbers:
 
-- At 100,000 memories the recall work is under 0.3 ms at p50 and 6.3 ms at p99, so the target
-  "full CLI recall under 10 ms at p99" holds for the memory path. The whole command is 3.6 ms at
-  p50; its p99 is dominated by process start, not by Hemory: `hemory version` (no daemon at all)
-  measures 2.8 ms p50 and 10–17 ms p99 on this machine.
-- A save costs one `F_FULLFSYNC` on macOS, about 5 ms at small sizes and more as the log grows.
-  That is the price of confirming only what is on disk; `.Ordered` sync measured 0.8 ms but is not
-  the strongest guarantee, so Hemory does not use it.
-- Memory grows linearly: about 1.6 KB per memory at 100,000 and 1.2 KB at 1,000,000 (entries,
-  postings, and the 24-byte string header on every token).
+- Recall as a command is mostly process start: `hemory version`, which never reaches the daemon,
+  measures about 2.6 ms at p50 and 12–17 ms at p99 on this machine. The MCP server is already
+  running, so it skips that cost.
+- A save waits for one `F_FULLFSYNC` on macOS, about 5 ms. That is the price of confirming only
+  what is on disk; `.Ordered` sync measured 0.8 ms but is not the strongest guarantee.
+- Cold start is paid once per daemon start: the log is replayed and indexed before the first
+  answer.
 
 Search quality: `pkg/memory/quality_tests.blood` runs 30 realistic questions over 30 memories; 30 of
 30 find the right memory in the top five. Keyword search does not know synonyms ("how do I install
@@ -141,6 +143,7 @@ this machine.
 - Keyword search only (BM25 over an inverted index, with prefix matching for words absent from the
   vocabulary). No embeddings.
 - Memories are per machine; there is no team sync or export yet.
+- One scope can take 16.7 million saves and replacements; past that the daemon stops and cannot reload that log.
 - The daemon answers only the user that started it, on a local socket in `~/.hemory`.
 - Blood is pre-alpha and pins to `0.0.24` in `workspace.blood`; the MCP package it uses is marked
   early by its authors. The log is the contract: if Hemory is ever rewritten, the data stays.
@@ -148,7 +151,7 @@ this machine.
 ## Development
 
 ```
-scripts/test.sh        # blood check + blood test (40 tests)
+scripts/test.sh        # blood check + blood test (49 tests)
 scripts/build.sh       # release binary
 scripts/crash_test.sh  # start race + kill -9 under load (needs jq)
 scripts/bench.sh       # 1,000 / 100,000 / 1,000,000 memories

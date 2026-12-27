@@ -11,10 +11,10 @@ test "the log reads back what it wrote" {
         defer std.test.TempDir.close_quiet(move dir)
         let path = std.path.join(dir.path(), "log.jsonl")
         std.sys.write_text(path, "${put_line("a", "Use pnpm")}\n${put_line("b", "Run tests")}\n")?
-        let reader = LogReader.open(path)?
+        let reader = LogReader.open(path)
         let seen: Vec<str> = []
         loop {
-            match reader.next() {
+            match reader.next()? {
                 .Some(rec) => {
                     if rec.e is .Some(e) { seen.push(e.id.clone()) }
                 }
@@ -35,10 +35,10 @@ test "an unfinished last line is left out and truncated" {
         let path = std.path.join(dir.path(), "log.jsonl")
         let good = put_line("a", "Use pnpm")
         std.sys.write_text(path, "$good\n{\"t\":\"put\",\"e\":{\"id\":\"half")?
-        let reader = LogReader.open(path)?
+        let reader = LogReader.open(path)
         let n: u64 = 0
         loop {
-            match reader.next() {
+            match reader.next()? {
                 .Some(_) => n += 1
                 .None => break,
             }
@@ -58,10 +58,10 @@ test "a damaged line in the middle is skipped, counted and kept" {
         let path = std.path.join(dir.path(), "log.jsonl")
         let text = "${put_line("a", "Use pnpm")}\nnot json at all\n${put_line("b", "Run tests")}\n"
         std.sys.write_text(path, text)?
-        let reader = LogReader.open(path)?
+        let reader = LogReader.open(path)
         let seen: Vec<str> = []
         loop {
-            match reader.next() {
+            match reader.next()? {
                 .Some(rec) => {
                     if rec.e is .Some(e) { seen.push(e.id.clone()) }
                 }
@@ -80,9 +80,47 @@ test "a missing log is an empty one" {
         let dir = std.test.TempDir.new()?
         defer std.test.TempDir.close_quiet(move dir)
         let path = std.path.join(dir.path(), "missing.jsonl")
-        let reader = LogReader.open(path)?
-        assert reader.next() is .None
+        let reader = LogReader.open(path)
+        assert reader.next()? is .None
         let stats = reader.finish(path)?
         assert stats.records == 0 && stats.good_len == 0 && stats.damaged == 0
+    }
+}
+
+test "a log much larger than one read is read line by line, with its unfinished tail dropped" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "log.jsonl")
+        let text = std.bytes.Bytes.new()
+        for i in 0..6000 {
+            text.push_str(put_line("e$i", "memory number $i with enough text to cross several read buffers"))
+            text.push_byte('\n')
+        }
+        // One line far longer than a read.
+        let long = std.bytes.Bytes.new()
+        for _ in 0..200000 { long.push_byte('y') }
+        text.push_str(put_line("big", long.to_str()?))
+        text.push_byte('\n')
+        let good = text.len()
+        text.push_str("{\"t\":\"put\",\"e\":{\"id\":\"half")
+        std.sys.Fs.write_durable(path, text.view_of(), std.os.SyncMode.Ordered)?
+        let reader = LogReader.open(path)
+        let count: u64 = 0
+        let last = ""
+        loop {
+            match reader.next()? {
+                .Some(rec) => {
+                    count += 1
+                    if rec.e is .Some(e) { last = e.id.clone() }
+                }
+                .None => break,
+            }
+        }
+        let stats = reader.finish(path)?
+        assert count == 6001 && last == "big"
+        assert stats.records == 6001 && stats.damaged == 0
+        assert stats.good_len == good
+        assert std.sys.Fs.read(path)?.len() == good
     }
 }

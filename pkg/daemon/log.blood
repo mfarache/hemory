@@ -10,62 +10,84 @@ pub struct LoadStats {
     pub total_len: u64
 }
 
+/// How much of the log is read at once, so that loading does not hold the whole file.
+const CHUNK: u64 = 262_144
+
 /// Reads the log a line at a time. A last line without a newline was cut off by a crash and is
 /// left out; a damaged line anywhere else is skipped and counted.
 pub struct LogReader {
-    data: Vec<u8>
-    pos: u64
+    path: str
+    buf: std.bytes.Bytes
+    pos: u64        // start of the next line in `buf`
+    scanned: u64    // how far `buf` is known to hold no newline
+    read: u64       // bytes taken from the file
     good: u64
     records: u64
     damaged: u64
+    ended: bool
 }
 
-pub fn LogReader.open(path: str) -> LogReader needs { std.sys.Fs } fails { std.sys.IoError } {
-    let data = std.sys.Fs.read(path) catch {
-        std.sys.IoError { kind: .NotFound, path: _ } => Vec.new<u8>()
-        err => fail err
+pub fn LogReader.open(path: str) -> LogReader {
+    LogReader { path: path.clone(), buf: std.bytes.Bytes.new(), pos: 0, scanned: 0, read: 0, good: 0, records: 0, damaged: 0, ended: false }
+}
+
+/// Drops the lines already returned and reads the next chunk. A missing log is an empty one.
+fn LogReader.fill(mut r: LogReader) needs { std.sys.Fs } fails { std.sys.IoError } {
+    r.buf.consume(r.pos)
+    r.scanned -= r.pos
+    r.pos = 0
+    match try std.sys.Fs.open(r.path, std.sys.OpenHow.Read) {
+        .Ok(fd) => {
+            defer std.sys.Fs.close_quiet(move fd)
+            let got = std.sys.Fs.read_at(fd, r.read, CHUNK, mut r.buf)?
+            r.read += got
+            if got == 0 { r.ended = true }
+        }
+        .Err(err) => {
+            if !(err.kind is .NotFound) { fail err }
+            r.ended = true
+        }
     }
-    LogReader { data: move data, pos: 0, good: 0, records: 0, damaged: 0 }
 }
 
 /// The next well-formed record, or `.None` at the end of the readable part.
-pub fn LogReader.next(mut r: LogReader) -> Option<LogLine> {
-    let n = r.data.len()
+pub fn LogReader.next(mut r: LogReader) -> Option<LogLine> needs { std.sys.Fs } fails { std.sys.IoError } {
     loop {
-        if r.pos >= n { return .None }
-        let nl = std.bytes.find_byte(r.data, r.pos, n, '\n')
-        if nl == n { return .None }
-        let line_bytes = r.data[r.pos..nl]
-        r.pos = nl + 1
-        r.good = r.pos
-        let text: str = match try std.bytes.to_str(line_bytes) {
-            .Ok(valid) => valid
-            .Err(_) => {
-                r.damaged += 1
-                continue
-            }
-        }
-        if text.is_empty() {
-            r.damaged += 1
+        let n = r.buf.len()
+        let nl = std.bytes.find_byte(r.buf.view_of(), r.scanned, n, '\n')
+        if nl == n {
+            if r.ended { return .None }
+            r.scanned = n
+            r.fill()?
             continue
         }
-        match try std.json.decode<LogLine>(text) {
-            .Ok(rec) => {
-                r.records += 1
-                return .Some(rec)
-            }
-            .Err(_) => {
-                r.damaged += 1
-                continue
-            }
+        let parsed: Option<LogLine> = parse_line(r.buf.view_of()[r.pos..nl])
+        r.pos = nl + 1
+        r.scanned = r.pos
+        r.good = r.read - (n - r.pos)
+        if parsed.is_some() {
+            r.records += 1
+            return parsed
         }
+        r.damaged += 1
+    }
+}
+
+fn parse_line(bytes: [u8]) -> Option<LogLine> {
+    let text: str = match try std.bytes.to_str(bytes) {
+        .Ok(valid) => valid
+        .Err(_) => return .None
+    }
+    match move (try std.json.decode<LogLine>(text)) {
+        .Ok(rec) => .Some(move rec)
+        .Err(_) => .None
     }
 }
 
 /// Finishes reading: drops an unfinished last line from the file, if there is one, so the next
 /// append starts on a fresh line. The dropped bytes were never a confirmed memory.
 pub fn LogReader.finish(move r: LogReader, path: str) -> LoadStats needs { std.sys.Fs } fails { std.sys.IoError } {
-    let total = r.data.len()
+    let total = r.read
     let good = r.good
     if good < total {
         let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?

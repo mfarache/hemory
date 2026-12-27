@@ -42,7 +42,7 @@ pub struct State {
     socket_path: str
     scope_pos: Map<str, u64>
     indexes: Vec<memory.Index>
-    scope_of: Map<str, str>
+    scope_of: Map<str, u64>  // id to its scope's position in `indexes`
     reqs: Map<str, ReqOutcome>
     aliases: Map<str, Vec<str>>
     pending_ids: Set<str>
@@ -103,24 +103,23 @@ pub fn State.index_for(mut s: State, scope: str) -> u64 {
     }
 }
 
-/// Applies `entry` to the scope's index. The index leaves its slot while it is borrowed so the
+/// Applies `entry` to the index at `pos`. The index leaves its slot while it is borrowed so the
 /// borrow checker sees no alias; nothing else touches the slot meanwhile.
-fn State.upsert_in(mut s: State, scope: str, move entry: memory.Entry) {
-    let pos = s.index_for(scope)
+fn State.upsert_at(mut s: State, pos: u64, move entry: memory.Entry) {
     let idx = std.mem.replace(mut s.indexes[pos], memory.Index.new())
     idx.upsert(move entry)
     let _ = std.mem.replace(mut s.indexes[pos], move idx)
 }
 
-fn State.remove_in(mut s: State, scope: str, id: str) -> bool {
-    match s.scope_pos.lookup(scope) {
+/// Removes `id` from whichever scope holds it.
+fn State.remove(mut s: State, id: str) {
+    match s.scope_of.remove(id) {
         .Some(pos) => {
             let idx = std.mem.replace(mut s.indexes[pos], memory.Index.new())
-            let removed = idx.remove(id)
+            let _ = idx.remove(id)
             let _ = std.mem.replace(mut s.indexes[pos], move idx)
-            removed
         }
-        .None => false
+        .None => ()
     }
 }
 
@@ -175,14 +174,11 @@ fn State.entries_in(mut s: State, scope: str) -> Vec<memory.Entry> {
 /// The live entry with `id`, wherever it lives.
 pub fn State.find(mut s: State, id: str) -> Option<memory.Entry> {
     match s.scope_of.lookup(id) {
-        .Some(scope) => match s.scope_pos.lookup(scope) {
-            .Some(pos) => {
-                let idx = std.mem.replace(mut s.indexes[pos], memory.Index.new())
-                let got = idx.get(id)
-                let _ = std.mem.replace(mut s.indexes[pos], move idx)
-                got
-            }
-            .None => .None
+        .Some(pos) => {
+            let idx = std.mem.replace(mut s.indexes[pos], memory.Index.new())
+            let got = idx.get(id)
+            let _ = std.mem.replace(mut s.indexes[pos], move idx)
+            got
         }
         .None => .None
     }
@@ -245,22 +241,17 @@ pub fn State.apply_record(mut s: State, move rec: LogLine) {
     if rec.t == "put" {
         match move rec.e {
             .Some(entry) => {
-                let scope = entry.scope.clone()
                 let id = entry.id.clone()
                 let rev = entry.rev
-                s.upsert_in(scope, move entry)
-                s.scope_of.insert(id.clone(), scope)
+                let pos = s.index_for(entry.scope)
+                s.upsert_at(pos, move entry)
+                s.scope_of.insert(id.clone(), pos)
                 if !rec.req.is_empty() { s.reqs.insert(rec.req.clone(), ReqOutcome { id, rev }) }
             }
             .None => ()
         }
     } else if rec.t == "forget" {
-        match s.scope_of.remove(rec.id.clone()) {
-            .Some(scope) => {
-                let _ = s.remove_in(scope, rec.id)
-            }
-            .None => ()
-        }
+        s.remove(rec.id)
         if !rec.req.is_empty() { s.reqs.insert(rec.req.clone(), ReqOutcome { id: rec.id.clone(), rev: rec.rev ?? 0 }) }
     } else if rec.t == "alias" {
         if !rec.from.is_empty() && !rec.to.is_empty() { add_alias(mut s, rec.to, rec.from) }
@@ -554,8 +545,9 @@ pub fn State.apply_done(mut s: State, p: PendingJob, compacted: bool, end: u64) 
         let id = e.id.clone()
         let rev = e.rev
         let similar = s.similar_to(scope, e, SIMILAR_LIMIT)
-        s.upsert_in(scope, move e.clone())
-        s.scope_of.insert(id.clone(), scope)
+        let pos = s.index_for(scope)
+        s.upsert_at(pos, move e.clone())
+        s.scope_of.insert(id.clone(), pos)
         if !p.req.is_empty() { s.reqs.insert(p.req.clone(), ReqOutcome { id: id.clone(), rev }) }
         s.pending_ids.remove(id.clone())
         s.pending_reqs.remove(p.req.clone())
@@ -566,12 +558,7 @@ pub fn State.apply_done(mut s: State, p: PendingJob, compacted: bool, end: u64) 
         r.similar = similar
         r
     } else if p.kind == JOB_FORGET {
-        match s.scope_of.remove(p.id.clone()) {
-            .Some(scope) => {
-                let _ = s.remove_in(scope, p.id)
-            }
-            .None => ()
-        }
+        s.remove(p.id)
         if !p.req.is_empty() { s.reqs.insert(p.req.clone(), ReqOutcome { id: p.id.clone(), rev: p.rev }) }
         s.pending_ids.remove(p.id.clone())
         s.pending_reqs.remove(p.req.clone())

@@ -2,13 +2,21 @@
 /// the socket and as a whole command, saves, and the daemon's memory.
 namespace bench
 
-const VOCAB: [str; 24] = [
-    "install", "build", "test", "deploy", "cache", "compiler", "database", "socket", "token", "config",
-    "package", "manager", "script", "runner", "server", "client", "index", "search", "memory", "project",
-    "branch", "merge", "review", "release",
-]
+/// How many distinct words the generated memories draw from.
+const VOCABULARY: f64 = 20_000.0
 
-fn word(seed: u64) -> str { VOCAB[seed % 24].clone() }
+/// Word `seed` of a fixed, skewed stream: a few words are in many memories and most are rare, as
+/// in real text. Rank 0 is the commonest.
+fn word(seed: u64) -> str {
+    let u = (std.hash.mix64(seed) % 1_000_000).to_f64() / 1_000_000.0
+    "w${std.f64.exp(u * std.f64.ln(VOCABULARY)).floor().to_u64() - 1}"
+}
+
+fn words(seed: u64, n: u64) -> str {
+    let out = word(seed)
+    for i in 1..n { out.push(" ${word(seed + i)}") }
+    out
+}
 
 fn hex_id(i: u64) -> str {
     let hex = "0123456789abcdef"
@@ -31,10 +39,6 @@ fn generate(path: str, entries: u64) -> Option<str> needs { std.sys.Fs } {
             let out = std.bytes.Bytes.with_capacity(1_048_576)
             let failed: Option<str> = try {
                 for i in 0..entries {
-                    let a = i * 2654435761 % 97
-                    let b = i * 40503 % 89
-                    let c = i * 69069 % 83
-                    let d = i * 2246822519 % 79
                     let scope = if i % 10 == 0 {
                         "global"
                     } else if i % 10 == 9 {
@@ -45,15 +49,15 @@ fn generate(path: str, entries: u64) -> Option<str> needs { std.sys.Fs } {
                     let e = memory.Entry {
                         id: hex_id(i),
                         rev: 1,
-                        what: "Memory ${i} about ${word(a)} and ${word(b)} in ${word(c)} ${word(d)}".clone(),
-                        why: "Recorded while ${word(b)} the ${word(a)}".clone(),
+                        what: words(i * 20, 12),
+                        why: words(i * 20 + 12, 8),
                         kind: memory.KINDS[i % 6].clone(),
                         topic: "topic${i % 200}".clone(),
                         source: "bench",
                         scope,
                         at: "2026-01-01T00:00:00Z",
                     }
-                    let line = daemon.encode_line(daemon.LogLine { t: "put", req: "", e: .Some(e), id: "", rev: .None, from: "", to: "" })
+                    let line = daemon.encode_line(daemon.LogLine { t: "put", req: "r_bench${i}", e: .Some(e), id: "", rev: .None, from: "", to: "" })
                     out.push_str(line)
                     out.push_byte('\n')
                     if out.len() >= 1_048_576 {
@@ -126,6 +130,22 @@ fn report(label: str, mut samples: Vec<u64>) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out("${label}: p50 ${p50 / 1000} us, p90 ${p90 / 1000} us, p99 ${p99 / 1000} us, max ${max / 1000} us\n") ?? ()
 }
 
+fn save_request(what: str) -> daemon.Request needs { std.sys.Random } {
+    daemon.Request { v: daemon.VERSION.clone(), op: "remember", req: hemory.request_id(), what: .Some(what.clone()), scope: "repo:github.com/bench/app" }
+}
+
+/// Nanoseconds from sending a change to its confirmation.
+fn timed_change(home: str, req: daemon.Request) -> u64 needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let t0 = std.sys.Clock.now()
+    let answer = daemon.call(home, req, false)
+    let took = std.sys.Clock.now() - t0
+    match answer {
+        .Ok(r) => if !r.ok { std.sys.Stdio.eprintln("hemory bench: ${r.error}") }
+        .Err(fail) => std.sys.Stdio.eprintln("hemory bench: ${fail.message}")
+    }
+    took
+}
+
 fn rss_mb(pid: u32) -> u64 needs { std.sys.Process } {
     let cmd = std.sys.command("ps")
     cmd.args.push("-o")
@@ -177,9 +197,8 @@ pub fn run(move args: hemory.Args) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
     let cold_us = (std.sys.Clock.now() - launch) / 1000
     std.sys.Stdio.write_out("entries: ${entries}  cold start: ${cold_us / 1000} ms (${cold_us % 1000} us)  daemon pid: ${loaded.daemon_pid ?? 0}\n") ?? ()
     let queries: Vec<str> = [
-        "install package manager", "test script runner", "compiler cache",
-        "database index search", "socket server client", "token config",
-        "topic7", "memory 4242", "release branch merge", "review deploy",
+        "w15000", "w0", "w0 w1 w2 w3 w4", "w50 w200", "w7 w4000", "topic7", "decision", "zzzznotthere",
+        "w3 w900 w12000", "w1",
     ]
     // recall over the socket, one process
     let sock_us: Vec<u64> = []
@@ -231,25 +250,27 @@ pub fn run(move args: hemory.Args) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
         cli_us.push(t1 - t0)
     }
     report("recall (whole command)", mut cli_us)
-    // saves, one at a time
-    let save_us: Vec<u64> = []
+    // changes, one at a time; each waits for its disk sync
     let save_samples = std.num.min(samples, 60)
+    let common_us: Vec<u64> = []
+    let unique_us: Vec<u64> = []
     for s in 0..save_samples {
-        let req = daemon.Request {
-            v: daemon.VERSION.clone(),
-            op: "remember",
-            req: hemory.request_id(),
-            what: .Some("Bench save ${s} about ${word(s * 7)}".clone()),
-            why: .Some("Measured save"),
-            kind: .Some("fact"),
-            scope: "repo:github.com/bench/app",
-        }
-        let t0 = std.sys.Clock.now()
-        let _ = daemon.call(home, req, false)
-        let t1 = std.sys.Clock.now()
-        save_us.push(t1 - t0)
+        common_us.push(timed_change(home, save_request("w0 w1 w2 bench ${s}")))
+        unique_us.push(timed_change(home, save_request("onlyhere${s}a onlyhere${s}b")))
     }
-    report("save (socket, disk sync included)", mut save_us)
+    report("save, common words", mut common_us)
+    report("save, unique words", mut unique_us)
+    let changes = std.num.min(save_samples, entries / 4)
+    let replace_us: Vec<u64> = []
+    let forget_us: Vec<u64> = []
+    for s in 0..changes {
+        let replace = daemon.Request { replaces: "${hex_id(s)}@1", ..save_request("replaced ${s}") }
+        replace_us.push(timed_change(home, replace))
+        let forget = daemon.Request { v: daemon.VERSION.clone(), op: "forget", req: hemory.request_id(), id: hex_id(entries / 2 + s), rev: 1 }
+        forget_us.push(timed_change(home, forget))
+    }
+    report("replace", mut replace_us)
+    report("forget", mut forget_us)
     let pid = loaded.daemon_pid ?? 0
     std.sys.Stdio.write_out("daemon memory: ${rss_mb(pid)} MB\n") ?? ()
     let _ = daemon.call(home, daemon.Request { v: daemon.VERSION.clone(), op: "stop" }, false)
