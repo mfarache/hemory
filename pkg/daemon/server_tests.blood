@@ -1,0 +1,265 @@
+namespace daemon
+
+priv fn await_up(home: str) -> bool needs { std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    let tries: u64 = 0
+    while tries < 1000 {
+        if is_up(home) { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+        tries += 1
+    }
+    false
+}
+
+priv fn ask(home: str, req: Request) -> Response needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    match call(home, req, false) {
+        .Ok(r) => r
+        .Err(fail) => refusal(fail.code, fail.message)
+    }
+}
+
+priv fn empty_entry() -> memory.Entry { memory.Entry { id: "", rev: 0, what: "", scope: "", at: "" } }
+
+priv fn rem(req: str, what: str, scope: str) -> Request {
+    Request { v: VERSION.clone(), op: "remember", req: req.clone(), what: .Some(what.clone()), scope: scope.clone() }
+}
+
+test "remember, recall, forget and status over the socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        scope {
+            let server = fork { daemon_main(home.clone()) ?? 1 }
+            assert await_up(home)
+            let saved = ask(home, Request { why: .Some("CI cache expects pnpm-lock.yaml"), kind: .Some("decision"), topic: .Some("package-manager"), source: .Some("AGENTS.md"), ..rem("rq1", "Use pnpm for installs", "repo:test") })
+            assert saved.ok
+            let e = saved.entry ?? empty_entry()
+            assert e.rev == 1 && e.kind == "decision" && e.topic == "package-manager" && e.scope == "repo:test"
+            assert e.id.len() == 8
+            let found = ask(home, Request { v: VERSION.clone(), op: "recall", query: "which package manager", scope: "repo:test" })
+            assert found.ok && found.results.len() == 1 && found.results[0].id == e.id
+            let status = ask(home, Request { v: VERSION.clone(), op: "status" })
+            assert status.ok && (status.entries ?? 0) == 1
+            let gone = ask(home, Request { v: VERSION.clone(), op: "forget", req: "rq2", id: e.id.clone(), rev: 1 })
+            assert gone.ok && (gone.rev ?? 0) == 2
+            let empty = ask(home, Request { v: VERSION.clone(), op: "recall", query: "pnpm", scope: "repo:test" })
+            assert empty.ok && empty.results.is_empty()
+            let _ = ask(home, Request { v: VERSION.clone(), op: "stop" })
+            assert std.tasks.Task.join_ok(move server) == 0
+        }
+    }
+}
+
+test "a repeated request id is answered once and saves once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        scope {
+            let server = fork { daemon_main(home.clone()) ?? 1 }
+            assert await_up(home)
+            let first = ask(home, rem("same-req", "Use pnpm", "repo:test"))
+            let second = ask(home, rem("same-req", "Use pnpm", "repo:test"))
+            assert first.ok && second.ok
+            assert (first.entry ?? empty_entry()).id == (second.entry ?? empty_entry()).id
+            let status = ask(home, Request { v: VERSION.clone(), op: "status" })
+            assert (status.entries ?? 0) == 1
+            let _ = ask(home, Request { v: VERSION.clone(), op: "stop" })
+            assert std.tasks.Task.join_ok(move server) == 0
+        }
+    }
+}
+
+test "replace keeps what was not given, bumps the revision, and a stale revision is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        scope {
+            let server = fork { daemon_main(home.clone()) ?? 1 }
+            assert await_up(home)
+            let saved = ask(home, Request { why: .Some("CI cache"), kind: .Some("decision"), topic: .Some("package-manager"), source: .Some("AGENTS.md"), ..rem("r1", "Use pnpm for installs", "repo:test") })
+            let e = saved.entry ?? empty_entry()
+            let replaced = ask(home, Request { v: VERSION.clone(), op: "remember", req: "r2", what: .Some("Use yarn for installs"), replaces: "${e.id}@1".clone() })
+            assert replaced.ok
+            let e2 = replaced.entry ?? empty_entry()
+            assert e2.id == e.id && e2.rev == 2
+            assert e2.what == "Use yarn for installs" && e2.why == "CI cache" && e2.kind == "decision" && e2.topic == "package-manager" && e2.source == "AGENTS.md"
+            let stale = ask(home, Request { v: VERSION.clone(), op: "remember", req: "r3", what: .Some("Use npm"), replaces: "${e.id}@1".clone() })
+            assert !stale.ok && stale.code == "conflict"
+            assert stale.error.contains("${e.id}@2")
+            let stale_forget = ask(home, Request { v: VERSION.clone(), op: "forget", req: "r4", id: e.id.clone(), rev: 1 })
+            assert !stale_forget.ok && stale_forget.code == "conflict"
+            let gone = ask(home, Request { v: VERSION.clone(), op: "forget", req: "r5", id: e.id.clone(), rev: 2 })
+            assert gone.ok
+            let missing = ask(home, Request { v: VERSION.clone(), op: "forget", req: "r6", id: e.id.clone(), rev: 3 })
+            assert !missing.ok && missing.code == "not_found"
+            let _ = ask(home, Request { v: VERSION.clone(), op: "stop" })
+            assert std.tasks.Task.join_ok(move server) == 0
+        }
+    }
+}
+
+test "a secret shape is refused and nothing is saved" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        scope {
+            let server = fork { daemon_main(home.clone()) ?? 1 }
+            assert await_up(home)
+            let refused = ask(home, rem("r1", "deploy with ghp_abcdefghijklmnopqrstuvwxyz0123456789", "repo:test"))
+            assert !refused.ok && refused.code == "secret" && refused.error.contains("GitHub token")
+            let status = ask(home, Request { v: VERSION.clone(), op: "status" })
+            assert (status.entries ?? 0) == 0
+            let _ = ask(home, Request { v: VERSION.clone(), op: "stop" })
+            assert std.tasks.Task.join_ok(move server) == 0
+        }
+    }
+}
+
+test "a repo memory hides a global one on the same topic, but not otherwise" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        scope {
+            let server = fork { daemon_main(home.clone()) ?? 1 }
+            assert await_up(home)
+            let _ = ask(home, Request { topic: .Some("package-manager"), ..rem("g1", "Use npm everywhere", "global") })
+            let _ = ask(home, Request { topic: .Some("style"), ..rem("g2", "Prefer terse answers", "global") })
+            let _ = ask(home, Request { topic: .Some("package-manager"), ..rem("r1", "Use pnpm in this repo", "repo:test") })
+            let hidden = ask(home, Request { v: VERSION.clone(), op: "recall", query: "package manager", scope: "repo:test" })
+            assert hidden.results.len() == 1 && hidden.results[0].what == "Use pnpm in this repo"
+            let shown = ask(home, Request { v: VERSION.clone(), op: "recall", query: "terse answers", scope: "repo:test" })
+            assert shown.results.len() == 1 && shown.results[0].scope == "global"
+            let other = ask(home, Request { v: VERSION.clone(), op: "recall", query: "package manager", scope: "repo:other" })
+            assert other.results.len() == 1 && other.results[0].what == "Use npm everywhere"
+            let _ = ask(home, Request { v: VERSION.clone(), op: "stop" })
+            assert std.tasks.Task.join_ok(move server) == 0
+        }
+    }
+}
+
+test "compact drops forgotten memories from the file and keeps live ones" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        scope {
+            let server = fork { daemon_main(home.clone()) ?? 1 }
+            assert await_up(home)
+            let a = ask(home, rem("r1", "Forgotten secret plan", "repo:test"))
+            let id = (a.entry ?? empty_entry()).id.clone()
+            let _ = ask(home, rem("r2", "Keep this memory", "repo:test"))
+            let _ = ask(home, Request { v: VERSION.clone(), op: "forget", req: "r3", id: id, rev: 1 })
+            let compacted = ask(home, Request { v: VERSION.clone(), op: "compact" })
+            assert compacted.ok && compacted.compacted is .Some(true)
+            let text = std.sys.Fs.read_text(log_path(home)) ?? ""
+            assert !text.contains("Forgotten secret plan")
+            assert text.contains("Keep this memory")
+            assert text.lines().len() == 1
+            let found = ask(home, Request { v: VERSION.clone(), op: "recall", query: "keep memory", scope: "repo:test" })
+            assert found.results.len() == 1
+            let _ = ask(home, Request { v: VERSION.clone(), op: "stop" })
+            assert std.tasks.Task.join_ok(move server) == 0
+        }
+    }
+}
+
+test "memories survive a daemon restart, and an unfinished last line is dropped" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        scope {
+            let server = fork { daemon_main(home.clone()) ?? 1 }
+            assert await_up(home)
+            let _ = ask(home, rem("r1", "Use pnpm for installs", "repo:test"))
+            let _ = ask(home, Request { v: VERSION.clone(), op: "stop" })
+            assert std.tasks.Task.join_ok(move server) == 0
+        }
+        // Simulate a crash mid-append: a partial line after the complete ones.
+        let lp = log_path(home)
+        let before = std.sys.Fs.read_text(lp) ?? ""
+        std.sys.write_text(lp, "${before}{\"t\":\"put\",\"e\":{\"id\":\"half")?
+        scope {
+            let server = fork { daemon_main(home.clone()) ?? 1 }
+            assert await_up(home)
+            let found = ask(home, Request { v: VERSION.clone(), op: "recall", query: "pnpm installs", scope: "repo:test" })
+            assert found.ok && found.results.len() == 1
+            let status = ask(home, Request { v: VERSION.clone(), op: "status" })
+            assert (status.entries ?? 0) == 1 && (status.damaged_lines ?? 1) == 0
+            let _ = ask(home, Request { v: VERSION.clone(), op: "stop" })
+            assert std.tasks.Task.join_ok(move server) == 0
+        }
+        assert (std.sys.Fs.read_text(lp) ?? "").len() == before.len()
+    }
+}
+
+test "an empty recall lists the newest memories first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        scope {
+            let server = fork { daemon_main(home.clone()) ?? 1 }
+            assert await_up(home)
+            let _ = ask(home, rem("r1", "First memory", "repo:test"))
+            let _ = ask(home, rem("r2", "Second memory", "repo:test"))
+            let recent = ask(home, Request { v: VERSION.clone(), op: "recall", scope: "repo:test", limit: 5 })
+            assert recent.ok && recent.results.len() == 2
+            assert recent.results[0].what == "Second memory" && recent.results[1].what == "First memory"
+            let _ = ask(home, Request { v: VERSION.clone(), op: "stop" })
+            assert std.tasks.Task.join_ok(move server) == 0
+        }
+    }
+}
+
+test "a client from another version is refused, and stop is still honoured" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        scope {
+            let server = fork { daemon_main(home.clone()) ?? 1 }
+            assert await_up(home)
+            let old = ask(home, Request { v: "0.0.1", op: "recall", query: "x", scope: "repo:test" })
+            assert !old.ok && old.code == "version"
+            let stopped = ask(home, Request { v: "0.0.1", op: "stop" })
+            assert stopped.ok
+            assert std.tasks.Task.join_ok(move server) == 0
+        }
+    }
+}
+
+test "a retried request id after a restart is answered from the log, not saved twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let first_id = ""
+        scope {
+            let server = fork { daemon_main(home.clone()) ?? 1 }
+            assert await_up(home)
+            let saved = ask(home, rem("fixed-req", "Use pnpm for installs", "repo:test"))
+            assert saved.ok
+            first_id = (saved.entry ?? empty_entry()).id.clone()
+            let _ = ask(home, Request { v: VERSION.clone(), op: "stop" })
+            assert std.tasks.Task.join_ok(move server) == 0
+        }
+        scope {
+            let server = fork { daemon_main(home.clone()) ?? 1 }
+            assert await_up(home)
+            let retried = ask(home, rem("fixed-req", "Different text that must not be saved", "repo:test"))
+            assert retried.ok && retried.entry is .Some(_)
+            assert (retried.entry ?? empty_entry()).id == first_id
+            let status = ask(home, Request { v: VERSION.clone(), op: "status" })
+            assert (status.entries ?? 0) == 1
+            let found = ask(home, Request { v: VERSION.clone(), op: "recall", query: "different", scope: "repo:test" })
+            assert found.results.is_empty()
+            let _ = ask(home, Request { v: VERSION.clone(), op: "stop" })
+            assert std.tasks.Task.join_ok(move server) == 0
+        }
+    }
+}

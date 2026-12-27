@@ -1,0 +1,41 @@
+/// Where Hemory keeps its things: `$HEMORY_HOME`, else `~/.hemory`.
+namespace daemon
+
+/// The Hemory directory, or `.None` when neither variable names one.
+pub fn home_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("HEMORY_HOME") is .Some(v) {
+        if !v.trim().is_empty() { return .Some(v.trim().clone()) }
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if !h.is_empty() { return .Some(std.path.join(h, ".hemory")) }
+    }
+    .None
+}
+
+/// Makes the directory, private to this user, when it is not there yet.
+pub fn ensure_home(home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.exists(home) ?? false) { std.sys.Fs.create_dir_mode(home, 0o700)? }
+}
+
+pub fn log_path(home: str) -> str { std.path.join(home, "log.jsonl") }
+
+/// The socket beside the log. When that path is too long for a Unix socket, a short name under
+/// `/tmp` is derived from it, so both sides still find it.
+pub fn socket_path(home: str) -> str {
+    let direct = std.path.join(home, "daemon.sock")
+    if direct.len() <= 100 { return direct }
+    let hash = std.hash.fnv1a(std.bytes.of_str(home))
+    let hex = "0123456789abcdef"
+    let tail = ""
+    let x = hash
+    for _ in 0..16 {
+        tail.push_byte(hex.byte(x & 15) & 127)
+        x = x >> 4
+    }
+    "/tmp/hemory-${tail}.sock"
+}
+
+/// The sentinel `try_lock_path` locks; the file it makes is `daemon.lock`.
+pub fn lock_path(home: str) -> str { std.path.join(home, "daemon") }
+
+pub fn error_log_path(home: str) -> str { std.path.join(home, "daemon.log") }

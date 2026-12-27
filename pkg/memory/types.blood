@@ -1,0 +1,90 @@
+/// What a memory is: the kinds Hemory knows, and one entry as it is stored.
+namespace memory
+
+/// What sort of thing was remembered.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Decision
+    Preference
+    Fact
+    Command
+    Bug
+    DeadEnd
+}
+
+/// Reads a kind from its name; `dead-end` and `dead end` are `dead_end` too.
+pub fn Kind.parse(text: str) -> Option<Kind> {
+    let lowered = std.text.lower(text.trim())
+    if lowered == "decision" {
+        .Some(.Decision)
+    } else if lowered == "preference" || lowered == "pref" {
+        .Some(.Preference)
+    } else if lowered == "fact" {
+        .Some(.Fact)
+    } else if lowered == "command" || lowered == "cmd" {
+        .Some(.Command)
+    } else if lowered == "bug" {
+        .Some(.Bug)
+    } else if lowered == "dead_end" || lowered == "dead-end" || lowered == "deadend" || lowered == "dead end" {
+        .Some(.DeadEnd)
+    } else {
+        .None
+    }
+}
+
+/// The name a kind is stored and shown under.
+pub fn Kind.as_str(kind: Kind) -> str {
+    match kind {
+        .Decision => "decision"
+        .Preference => "preference"
+        .Fact => "fact"
+        .Command => "command"
+        .Bug => "bug"
+        .DeadEnd => "dead_end"
+    }
+}
+
+/// Every kind, in the order help lists them.
+pub const KINDS: [str; 6] = ["decision", "preference", "fact", "command", "bug", "dead_end"]
+
+/// One remembered thing. Plain JSON, one per line in the log, so another tool can read it.
+@derive(std.Json)
+pub struct Entry {
+    pub id: str
+    pub rev: u64
+    pub what: str
+    @std.Json(omit_empty) pub why: str = ""
+    pub kind: str = "fact"
+    @std.Json(omit_empty) pub topic: str = ""
+    @std.Json(omit_empty) pub source: str = ""
+    pub scope: str
+    pub at: str
+    @std.Json(omit_empty) pub agent: str = ""
+    @std.Json(omit_empty) pub session: str = ""
+}
+
+/// `id@rev`, the way a caller names the exact version it read.
+pub fn Entry.reference(e: Entry) -> str { "${e.id}@${e.rev}" }
+
+/// Splits `id@rev`. A missing or non-numeric revision is `.None`.
+pub fn parse_reference(text: str) -> Option<(str, u64)> {
+    let at = text.rfind("@") ?? return .None
+    if at == 0 || at + 1 >= text.len() { return .None }
+    let rev = std.num.parse_u64(text[at + 1..]) catch { std.Malformed { .. } => return .None, std.Overflow {} => return .None }
+    .Some((text[0..at].clone(), rev))
+}
+
+/// The scope name of everything shared across projects.
+pub const GLOBAL_SCOPE: str = "global"
+
+/// The scope of one repository, named by its normalized remote or its local id.
+pub fn repo_scope(id: str) -> str { "repo:$id" }
+
+/// Whether `scope` is the global scope.
+pub fn is_global(scope: str) -> bool { scope == GLOBAL_SCOPE }
+
+/// The limit on `what` and `why` text, in bytes. Longer is refused, not cut.
+pub const MAX_TEXT: u64 = 4096
+
+/// The limit on `topic`, `source`, `agent` and `session`, in bytes.
+pub const MAX_LABEL: u64 = 512

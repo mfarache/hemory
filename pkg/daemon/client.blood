@@ -1,0 +1,152 @@
+/// Talking to the daemon: one request line, one answer line, and starting the daemon when it is
+/// not up. A daemon from another build is asked to stop and replaced.
+namespace daemon
+
+/// Why a call did not get an answer. `code` is `connect`, `daemon` or `protocol`.
+pub struct ClientFailure {
+    pub code: str
+    pub message: str,
+}
+
+fn connect_and_exchange(sock: str, line: str) -> Result<Response, ClientFailure> needs { std.sys.Unix, std.sys.Net } {
+    let fd = std.sys.Unix.connect(sock) catch { err => return .Err(ClientFailure { code: "connect", message: "cannot reach the Hemory daemon at $sock ($err)" }) }
+    defer std.sys.Net.close_quiet(move fd)
+    let tx = std.bytes.Bytes.with_capacity(line.len())
+    tx.push_str(line)
+    let sent: u64 = 0
+    while sent < tx.len() {
+        let put: Option<u64> = try { .Some(std.sys.Net.send_from(fd, tx, sent)?) } catch { std.sys.IoError { .. } => .None }
+        match put {
+            .Some(n) => {
+                if n == 0 { break }
+                sent += n
+            }
+            .None => return .Err(ClientFailure { code: "protocol", message: "the daemon closed while the request was being sent" })
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let ended = false
+    while !ended {
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut buf, 65536)?) } catch { std.sys.IoError { .. } => .None }
+        match got {
+            .None => return .Err(ClientFailure { code: "protocol", message: "the daemon closed while the answer was being read" })
+            .Some(0) => ended = true
+            .Some(_) => {
+                if std.bytes.find_byte(buf.view_of(), 0, buf.len(), '\n') < buf.len() {
+                    ended = true
+                } else if buf.len() > 1_048_576 {
+                    return .Err(ClientFailure { code: "protocol", message: "the daemon's answer is too large" })
+                }
+            }
+        }
+    }
+    let text = std.bytes.to_str(buf.view_of()) catch { std.Malformed { .. } => return .Err(ClientFailure { code: "protocol", message: "the daemon's answer is not text" }) }
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .Err(ClientFailure { code: "protocol", message: "the daemon closed without answering" }) }
+    let resp = std.json.decode<Response>(trimmed) catch { std.json.Bad { .. } => return .Err(ClientFailure { code: "protocol", message: "the daemon's answer is not one this client reads: $trimmed" }) }
+    .Ok(resp)
+}
+
+fn wait_up(sock: str, timeout_ms: u64) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    loop {
+        let probed: Option<std.os.Fd> = try { .Some(std.sys.Unix.connect(sock)?) } catch { std.sys.IoError { .. } => .None }
+        match probed {
+            .Some(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                return true
+            }
+            .None => {
+                if std.sys.Clock.now() - start > timeout_ms * 1_000_000 { return false }
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+        }
+    }
+}
+
+fn wait_down(sock: str, timeout_ms: u64) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    loop {
+        let probed: Option<std.os.Fd> = try { .Some(std.sys.Unix.connect(sock)?) } catch { std.sys.IoError { .. } => .None }
+        match probed {
+            .None => return true
+            .Some(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                if std.sys.Clock.now() - start > timeout_ms * 1_000_000 { return false }
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+        }
+    }
+}
+
+/// Starts `hemory daemon` detached, in its own session, its errors in `daemon.log`.
+fn start_daemon(home: str) -> Result<(), ClientFailure> needs { std.sys.Fs, std.sys.Process } {
+    ensure_home(home) catch { std.sys.IoError { .. } => return .Err(ClientFailure { code: "daemon", message: "cannot create the Hemory directory $home" }) }
+    let exe = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return .Err(ClientFailure { code: "daemon", message: "cannot find this program's own path to start the daemon" }) }
+    let cmd = std.sys.command(exe)
+    cmd.args.push("daemon")
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .File { path: error_log_path(home), append: true }, own_group: true, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => return .Err(ClientFailure { code: "daemon", message: "could not start the Hemory daemon" }) }
+    let detached = std.sys.IoChild.detach(move child)
+    match move detached {
+        .Ok(pid) => {
+            let _ = pid
+            .Ok(())
+        }
+        .Err(std.sys.IoDetachError { child: c, error: _ }) => {
+            std.sys.IoChild.abort(move c)
+            .Err(ClientFailure { code: "daemon", message: "could not detach the Hemory daemon" })
+        }
+    }
+}
+
+/// Sends `line` and, when a daemon of another version answers, replaces it and sends it once more.
+fn finish(move resp: Response, sock: str, line: str, home: str, auto_start: bool) -> Result<Response, ClientFailure> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    if resp.ok || resp.code != "version" || !auto_start { return .Ok(resp) }
+    let stop_line = "${std.json.encode(Request { op: "stop", v: VERSION.clone() })}\n"
+    let _ = connect_and_exchange(sock, stop_line)
+    let _ = wait_down(sock, 3000)
+    match start_daemon(home) {
+        .Ok(_) => ()
+        .Err(fail) => return .Err(fail)
+    }
+    if !wait_up(sock, 5000) {
+        return .Err(ClientFailure { code: "daemon", message: "the Hemory daemon did not restart; see ${error_log_path(home)}" })
+    }
+    connect_and_exchange(sock, line)
+}
+
+/// One call. With `auto_start`, a daemon that is not running is started first.
+pub fn call(home: str, req: Request, auto_start: bool) -> Result<Response, ClientFailure> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let sock = socket_path(home)
+    let line = "${std.json.encode(req)}\n"
+    match connect_and_exchange(sock, line) {
+        .Ok(resp) => finish(move resp, sock, line, home, auto_start)
+        .Err(fail) => {
+            if fail.code != "connect" || !auto_start { return .Err(fail) }
+            match start_daemon(home) {
+                .Ok(_) => ()
+                .Err(e) => return .Err(e)
+            }
+            if !wait_up(sock, 5000) {
+                return .Err(ClientFailure { code: "daemon", message: "the Hemory daemon did not start; see ${error_log_path(home)}" })
+            }
+            match connect_and_exchange(sock, line) {
+                .Ok(resp) => finish(move resp, sock, line, home, auto_start)
+                .Err(e) => .Err(e)
+            }
+        }
+    }
+}
+
+/// Whether a daemon answers at all, without starting one.
+pub fn is_up(home: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    let probed: Option<std.os.Fd> = try { .Some(std.sys.Unix.connect(socket_path(home))?) } catch { std.sys.IoError { .. } => .None }
+    match probed {
+        .Some(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        }
+        .None => false
+    }
+}

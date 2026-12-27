@@ -1,0 +1,14 @@
+/// `hemory`: the command-line tool and its MCP server.
+Package {
+    name: "hemory"
+    version: "0.1.0"
+    entry: "hemory.main"
+    ffi: Ffi {}
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "memory" }
+        Dep { name: "daemon", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+}

@@ -1,0 +1,116 @@
+namespace daemon.repo
+
+priv fn git_in(dir: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args.push("-C")
+    cmd.args.push(dir.clone())
+    for a in args { cmd.args.push(a.clone()) }
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+test "remote URLs normalize to one name" {
+    assert normalize_url("git@github.com:acme/widget.git") == "github.com/acme/widget"
+    assert normalize_url("https://github.com/acme/widget.git") == "github.com/acme/widget"
+    assert normalize_url("https://user:token@github.com/acme/widget/") == "github.com/acme/widget"
+    assert normalize_url("ssh://git@GitHub.com/acme/widget.git") == "github.com/acme/widget"
+    assert normalize_url("http://gitlab.example.com/team/sub/proj") == "gitlab.example.com/team/sub/proj"
+    assert normalize_url("file:///srv/git/widget.git") == "path:/srv/git/widget"
+    assert normalize_url("/srv/git/widget.git") == "path:/srv/git/widget"
+    assert normalize_url("  git@github.com:acme/widget  ") == "github.com/acme/widget"
+}
+
+test "scope values become scope names" {
+    assert scope_of_value("global", "/tmp") == "global"
+    assert scope_of_value("github.com/acme/widget", "/tmp") == "repo:github.com/acme/widget"
+    assert scope_of_value("git@github.com:acme/widget.git", "/tmp") == "repo:github.com/acme/widget"
+    assert scope_of_value("monorepo-x", "/tmp") == "repo:monorepo-x"
+    assert scope_of_value("/srv/git/widget", "/tmp") == "repo:path:/srv/git/widget"
+}
+
+test "a repo with an origin is named by its URL, whatever its spelling" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let repo = std.path.join(dir.path(), "r")
+        std.sys.Fs.create_dir_mode(repo, 0o700)?
+        assert git_in(repo, ["init", "-q"])
+        assert git_in(repo, ["remote", "add", "origin", "git@github.com:acme/widget.git"])
+        let got = detect(repo) ?? fail std.NotFound {}
+        assert got.scope == "repo:github.com/acme/widget" && got.alias == ""
+        assert detect(repo) is .Some(_)
+    }
+}
+
+test "a repo with no remote gets an id stored in its git config, stable across runs" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let repo = std.path.join(dir.path(), "r")
+        std.sys.Fs.create_dir_mode(repo, 0o700)?
+        assert git_in(repo, ["init", "-q"])
+        let first = detect(repo) ?? fail std.NotFound {}
+        assert first.scope.starts_with("repo:local:")
+        let again = detect(repo) ?? fail std.NotFound {}
+        assert again.scope == first.scope
+        // A remote added later: the URL wins and the old id becomes the alias.
+        assert git_in(repo, ["remote", "add", "origin", "https://github.com/acme/widget"])
+        let moved = detect(repo) ?? fail std.NotFound {}
+        assert moved.scope == "repo:github.com/acme/widget"
+        assert moved.alias == first.scope
+    }
+}
+
+test "hemory.scope in git config overrides the remote" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let repo = std.path.join(dir.path(), "r")
+        std.sys.Fs.create_dir_mode(repo, 0o700)?
+        assert git_in(repo, ["init", "-q"])
+        assert git_in(repo, ["remote", "add", "origin", "git@github.com:acme/widget.git"])
+        assert git_in(repo, ["config", "hemory.scope", "mono-shared"])
+        let got = detect(repo) ?? fail std.NotFound {}
+        assert got.scope == "repo:mono-shared" && got.alias == ""
+    }
+}
+
+test "a linked worktree resolves to the shared config" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let repo = std.path.join(dir.path(), "r")
+        std.sys.Fs.create_dir_mode(repo, 0o700)?
+        assert git_in(repo, ["init", "-q"])
+        assert git_in(repo, ["remote", "add", "origin", "git@github.com:acme/widget.git"])
+        assert git_in(repo, ["-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "--allow-empty", "-q", "-m", "init"])
+        let wt = std.path.join(dir.path(), "wt")
+        assert git_in(repo, ["worktree", "add", "-q", "-b", "side", wt.clone()])
+        let from_main = detect(repo) ?? fail std.NotFound {}
+        let from_wt = detect(wt) ?? fail std.NotFound {}
+        assert from_wt.scope == from_main.scope
+        assert from_wt.scope == "repo:github.com/acme/widget"
+    }
+}
+
+test "outside a repository there is no repo scope" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let none = detect(dir.path())
+        assert none is .None
+        assert resolve(.None, true, dir.path()) is .Ok(_)
+        let failed = resolve(.None, false, dir.path())
+        assert failed is .Err(_)
+        let named = match resolve(.Some("my-scope"), false, dir.path()) {
+            .Ok(r) => r
+            .Err(_) => fail std.NotFound {}
+        }
+        assert named.scope == "repo:my-scope"
+    }
+}

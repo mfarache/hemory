@@ -1,0 +1,6 @@
+/// `memory`: pure Hemory core. Entries, tokenizing, the in-memory index and the secret check.
+Package {
+    name: "memory"
+    src: "."
+    caps: []
+}

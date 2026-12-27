@@ -1,0 +1,79 @@
+/// Reading and writing `log.jsonl`: one JSON object per line, append only.
+namespace daemon
+
+/// What reading the log found.
+@derive(Copy)
+pub struct LoadStats {
+    pub records: u64
+    pub damaged: u64
+    pub good_len: u64
+    pub total_len: u64
+}
+
+/// Reads the log a line at a time. A last line without a newline was cut off by a crash and is
+/// left out; a damaged line anywhere else is skipped and counted.
+pub struct LogReader {
+    data: Vec<u8>
+    pos: u64
+    good: u64
+    records: u64
+    damaged: u64
+}
+
+pub fn LogReader.open(path: str) -> LogReader needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => Vec.new<u8>()
+        err => fail err
+    }
+    LogReader { data: move data, pos: 0, good: 0, records: 0, damaged: 0 }
+}
+
+/// The next well-formed record, or `.None` at the end of the readable part.
+pub fn LogReader.next(mut r: LogReader) -> Option<LogLine> {
+    let n = r.data.len()
+    loop {
+        if r.pos >= n { return .None }
+        let nl = std.bytes.find_byte(r.data, r.pos, n, '\n')
+        if nl == n { return .None }
+        let line_bytes = r.data[r.pos..nl]
+        r.pos = nl + 1
+        r.good = r.pos
+        let text: str = match try std.bytes.to_str(line_bytes) {
+            .Ok(valid) => valid
+            .Err(_) => {
+                r.damaged += 1
+                continue
+            }
+        }
+        if text.is_empty() {
+            r.damaged += 1
+            continue
+        }
+        match try std.json.decode<LogLine>(text) {
+            .Ok(rec) => {
+                r.records += 1
+                return .Some(rec)
+            }
+            .Err(_) => {
+                r.damaged += 1
+                continue
+            }
+        }
+    }
+}
+
+/// Finishes reading: drops an unfinished last line from the file, if there is one, so the next
+/// append starts on a fresh line. The dropped bytes were never a confirmed memory.
+pub fn LogReader.finish(move r: LogReader, path: str) -> LoadStats needs { std.sys.Fs } fails { std.sys.IoError } {
+    let total = r.data.len()
+    let good = r.good
+    if good < total {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, good)?
+    }
+    LoadStats { records: r.records, damaged: r.damaged, good_len: good, total_len: total }
+}
+
+/// One log line without its newline.
+pub fn encode_line(rec: LogLine) -> str { std.json.encode(rec) }

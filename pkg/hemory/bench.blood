@@ -1,0 +1,265 @@
+/// `hemory bench`: measures a fresh daemon over a generated log. Reports cold start, recall over
+/// the socket and as a whole command, saves, and the daemon's memory.
+namespace bench
+
+const VOCAB: [str; 24] = [
+    "install", "build", "test", "deploy", "cache", "compiler", "database", "socket", "token", "config",
+    "package", "manager", "script", "runner", "server", "client", "index", "search", "memory", "project",
+    "branch", "merge", "review", "release",
+]
+
+fn word(seed: u64) -> str { VOCAB[seed % 24].clone() }
+
+fn hex_id(i: u64) -> str {
+    let hex = "0123456789abcdef"
+    let out = ""
+    let x = i + 16_777_216
+    for k in 0..8 {
+        let shift = (7 - k) * 4
+        out.push_byte(hex.byte((x >> shift) & 15) & 127)
+    }
+    out
+}
+
+/// Writes a synthetic log of `entries` memories into `path`.
+fn generate(path: str, entries: u64) -> Option<str> needs { std.sys.Fs } {
+    let fd = try std.sys.Fs.open(path, std.sys.OpenHow.Truncate)
+    match fd {
+        .Err(err) => return .Some("cannot create ${path}: $err")
+        .Ok(file) => {
+            defer std.sys.Fs.close_quiet(move file)
+            let out = std.bytes.Bytes.with_capacity(1_048_576)
+            let failed: Option<str> = try {
+                for i in 0..entries {
+                    let a = i * 2654435761 % 97
+                    let b = i * 40503 % 89
+                    let c = i * 69069 % 83
+                    let d = i * 2246822519 % 79
+                    let scope = if i % 10 == 0 {
+                        "global"
+                    } else if i % 10 == 9 {
+                        "repo:github.com/bench/other"
+                    } else {
+                        "repo:github.com/bench/app"
+                    }
+                    let e = memory.Entry {
+                        id: hex_id(i),
+                        rev: 1,
+                        what: "Memory ${i} about ${word(a)} and ${word(b)} in ${word(c)} ${word(d)}".clone(),
+                        why: "Recorded while ${word(b)} the ${word(a)}".clone(),
+                        kind: memory.KINDS[i % 6].clone(),
+                        topic: "topic${i % 200}".clone(),
+                        source: "bench",
+                        scope,
+                        at: "2026-01-01T00:00:00Z",
+                    }
+                    let line = daemon.encode_line(daemon.LogLine { t: "put", req: "", e: .Some(e), id: "", rev: .None, from: "", to: "" })
+                    out.push_str(line)
+                    out.push_byte('\n')
+                    if out.len() >= 1_048_576 {
+                        std.sys.Fs.write_all(file, out.view_of())?
+                        out.clear()
+                    }
+                }
+                if out.len() > 0 { std.sys.Fs.write_all(file, out.view_of())? }
+                .None
+            } catch { err => .Some("cannot write ${path}: $err") }
+            failed
+        }
+    }
+}
+
+fn env_for(home: str) -> Vec<str> {
+    ["HEMORY_HOME=$home".clone(), "HOME=$home".clone(), "PATH=/usr/bin:/bin:/usr/sbin:/sbin"]
+}
+
+fn start_daemon(exe: str, home: str) -> Option<u32> needs { std.sys.Process } {
+    let cmd = std.sys.command(exe)
+    cmd.args.push("daemon")
+    cmd.env = .Some(env_for(home))
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .File { path: daemon.error_log_path(home), append: true }, own_group: true, reset_sigpipe: true, detached: true }
+    match try std.sys.spawn_io(cmd, opts) {
+        .Ok(child) => {
+            let pid = std.sys.IoChild.pid(child)
+            let detached = std.sys.IoChild.detach(move child)
+            match move detached {
+                .Ok(_) => .Some(pid)
+                .Err(std.sys.IoDetachError { child: c, error: _ }) => {
+                    std.sys.IoChild.abort(move c)
+                    .None
+                }
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+fn status_of(home: str) -> Option<daemon.Response> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    match daemon.call(home, daemon.Request { v: daemon.VERSION.clone(), op: "status" }, false) {
+        .Ok(r) => if r.ok { .Some(r) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+/// Waits for the daemon to answer `status`, which it can only do once the log is loaded.
+fn wait_loaded(home: str, timeout_ms: u64) -> Option<daemon.Response> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    loop {
+        if status_of(home) is .Some(r) { return .Some(r) }
+        if std.sys.Clock.now() - start > timeout_ms * 1_000_000 { return .None }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+fn percentile(sorted: Vec<u64>, p: u64) -> u64 {
+    if sorted.is_empty() { return 0 }
+    let idx = std.num.min(sorted.len() - 1, (sorted.len() * p) / 100)
+    sorted[idx]
+}
+
+fn report(label: str, mut samples: Vec<u64>) needs { std.sys.Stdio } {
+    samples.sort()
+    let p50 = percentile(samples, 50)
+    let p90 = percentile(samples, 90)
+    let p99 = percentile(samples, 99)
+    let max = if samples.is_empty() { 0 } else { samples[samples.len() - 1] }
+    std.sys.Stdio.write_out("${label}: p50 ${p50 / 1000} us, p90 ${p90 / 1000} us, p99 ${p99 / 1000} us, max ${max / 1000} us\n") ?? ()
+}
+
+fn rss_mb(pid: u32) -> u64 needs { std.sys.Process } {
+    let cmd = std.sys.command("ps")
+    cmd.args.push("-o")
+    cmd.args.push("rss=")
+    cmd.args.push("-p")
+    cmd.args.push("$pid".clone())
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            let kb = std.num.parse_u64(out.stdout.trim()) catch { std.Malformed { .. } => 0, std.Overflow {} => 0 }
+            kb / 1024
+        }
+        .Err(_) => 0,
+    }
+}
+
+pub fn run(move args: hemory.Args) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.FsSys } {
+    let entries = if args.entries == 0 { 100_000 } else { args.entries }
+    let samples = if args.samples == 0 { 200 } else { args.samples }
+    let home = "/tmp/hemory-bench-${std.sys.Process.pid()}"
+    std.sys.Fs.create_dir_mode(home, 0o700) ?? return 1
+    // A repository whose origin matches the scope most generated memories belong to, so the
+    // whole-command recall searches the same memories as the socket measurement.
+    let repo_dir = "/tmp/hemory-bench-repo-${std.sys.Process.pid()}"
+    let git_dir = std.path.join(repo_dir, ".git")
+    std.sys.Fs.make_dir_all(git_dir) ?? return 1
+    std.sys.write_text(std.path.join(git_dir, "config"), "[remote \"origin\"]\n\turl = git@github.com:bench/app.git\n") ?? return 1
+    let lp = daemon.log_path(home)
+    std.sys.Stdio.write_out("generating ${entries} memories...\n") ?? ()
+    let gen_start = std.sys.Clock.now()
+    match generate(lp, entries) {
+        .Some(why) => {
+            std.sys.Stdio.eprintln("hemory bench: $why")
+            return 1
+        }
+        .None => ()
+    }
+    let gen_ms = (std.sys.Clock.now() - gen_start) / 1_000_000
+    std.sys.Stdio.write_out("log: ${gen_ms} ms to generate\n") ?? ()
+    let exe = std.sys.Process.self_path() ?? return 1
+    let launch = std.sys.Clock.now()
+    let _ = start_daemon(exe, home)
+    let loaded = match wait_loaded(home, 120_000) {
+        .Some(r) => r
+        .None => {
+            std.sys.Stdio.eprintln("hemory bench: the daemon did not come up")
+            return 1
+        }
+    }
+    let cold_us = (std.sys.Clock.now() - launch) / 1000
+    std.sys.Stdio.write_out("entries: ${entries}  cold start: ${cold_us / 1000} ms (${cold_us % 1000} us)  daemon pid: ${loaded.daemon_pid ?? 0}\n") ?? ()
+    let queries: Vec<str> = [
+        "install package manager", "test script runner", "compiler cache",
+        "database index search", "socket server client", "token config",
+        "topic7", "memory 4242", "release branch merge", "review deploy",
+    ]
+    // recall over the socket, one process
+    let sock_us: Vec<u64> = []
+    for s in 0..samples {
+        let q = queries[s % 10].clone()
+        let t0 = std.sys.Clock.now()
+        let _ = daemon.call(home, daemon.Request { v: daemon.VERSION.clone(), op: "recall", query: q, scope: "repo:github.com/bench/app" }, false)
+        let t1 = std.sys.Clock.now()
+        sock_us.push(t1 - t0)
+    }
+    report("recall (socket round trip)", mut sock_us)
+    let ping_us: Vec<u64> = []
+    for s in 0..samples {
+        let t0 = std.sys.Clock.now()
+        let _ = daemon.call(home, daemon.Request { v: daemon.VERSION.clone(), op: "ping" }, false)
+        let t1 = std.sys.Clock.now()
+        ping_us.push(t1 - t0)
+    }
+    report("ping (socket round trip, no search)", mut ping_us)
+    let ver_us: Vec<u64> = []
+    for s in 0..std.num.min(samples, 100) {
+        let cmd = std.sys.command(exe)
+        cmd.args.push("version")
+        cmd.env = .Some(env_for(home))
+        let t0 = std.sys.Clock.now()
+        match try std.sys.Process.run_status(cmd) {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+        let t1 = std.sys.Clock.now()
+        ver_us.push(t1 - t0)
+    }
+    report("version (whole command, no daemon)", mut ver_us)
+    // recall as a whole command, process start included
+    let cli_us: Vec<u64> = []
+    let cli_samples = std.num.min(samples, 100)
+    for s in 0..cli_samples {
+        let cmd = std.sys.command(exe)
+        cmd.args.push("recall")
+        cmd.args.push(queries[s % 10].clone())
+        cmd.env = .Some(env_for(home))
+        std.sys.in_dir(mut cmd, repo_dir)
+        let t0 = std.sys.Clock.now()
+        match try std.sys.Process.run_status(cmd) {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+        let t1 = std.sys.Clock.now()
+        cli_us.push(t1 - t0)
+    }
+    report("recall (whole command)", mut cli_us)
+    // saves, one at a time
+    let save_us: Vec<u64> = []
+    let save_samples = std.num.min(samples, 60)
+    for s in 0..save_samples {
+        let req = daemon.Request {
+            v: daemon.VERSION.clone(),
+            op: "remember",
+            req: hemory.request_id(),
+            what: .Some("Bench save ${s} about ${word(s * 7)}".clone()),
+            why: .Some("Measured save"),
+            kind: .Some("fact"),
+            scope: "repo:github.com/bench/app",
+        }
+        let t0 = std.sys.Clock.now()
+        let _ = daemon.call(home, req, false)
+        let t1 = std.sys.Clock.now()
+        save_us.push(t1 - t0)
+    }
+    report("save (socket, disk sync included)", mut save_us)
+    let pid = loaded.daemon_pid ?? 0
+    std.sys.Stdio.write_out("daemon memory: ${rss_mb(pid)} MB\n") ?? ()
+    let _ = daemon.call(home, daemon.Request { v: daemon.VERSION.clone(), op: "stop" }, false)
+    let rm = std.sys.command("/bin/rm")
+    rm.args.push("-rf")
+    rm.args.push(home)
+    rm.args.push(repo_dir)
+    match try std.sys.Process.run_status(rm) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+    0
+}

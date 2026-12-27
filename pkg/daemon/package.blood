@@ -1,0 +1,7 @@
+/// `daemon`: the Hemory daemon, its client, the log and repository detection.
+Package {
+    name: "daemon"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [Dep { name: "memory" }]
+}

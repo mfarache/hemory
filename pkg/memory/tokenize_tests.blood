@@ -1,0 +1,32 @@
+namespace memory
+
+priv fn toks(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    tokenize(text, mut out)
+    out
+}
+
+test "tokenize lowercases and splits punctuation and paths" {
+    assert toks("Use pnpm for installs!") == ["use", "pnpm", "for", "installs"]
+    assert toks("pkg/daemon/serve.blood") == ["pkg", "daemon", "serve", "blood"]
+    assert toks("dead_end") == ["dead", "end"]
+}
+
+test "tokenize splits camelCase and letter/digit runs" {
+    assert toks("getUserName") == ["get", "user", "name"]
+    assert toks("sha256Hash") == ["sha256", "hash"]
+    assert toks("topic7") == ["topic7"]
+    assert toks("HTTPServer") == ["http", "server"] || toks("HTTPServer") == ["httpserver"]
+}
+
+test "tokenize handles unicode letters and separators" {
+    assert toks("Über café") == ["über", "café"]
+    assert toks("naïve—thing") == ["naïve", "thing"]
+}
+
+test "query terms drop stopwords and duplicates" {
+    assert query_terms("how do we use pnpm for the installs") == ["use", "pnpm", "installs"]
+    assert query_terms("pnpm pnpm PNPM") == ["pnpm"]
+    assert query_terms("the and of") == []
+    assert query_terms("") == []
+}

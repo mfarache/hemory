@@ -1,0 +1,473 @@
+/// The running daemon: one thread owns the state and a readiness queue over the socket; a second
+/// thread owns the log and syncs it to disk, so a recall never waits on a write.
+namespace daemon
+
+pub const TOKEN_LISTENER: u64 = 1
+pub const TOKEN_WAKER: u64 = 2
+pub const TOKEN_CLIENT_BASE: u64 = 3
+
+fn close_fd(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+
+/// Watches `fd` for `interest`, adding it to the queue the first time.
+fn watch(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: TOKEN_CLIENT_BASE + fd.to_u64() }
+    let changed: Option<std.sys.IoError> = try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        .None
+    } catch { err => .Some(err) }
+    if changed is .None { return true }
+    let added: Option<std.sys.IoError> = try {
+        std.sys.Poll.register(mut poll, fd, token, interest)?
+        .None
+    } catch { err => .Some(err) }
+    added is .None
+}
+
+/// Sends what the outbox still holds. `true` means the socket is full and the rest waits for a
+/// writable event; `false` means everything went out or the socket failed, so the caller closes.
+fn flush_conn(fd: i32, mut c: Conn) -> bool needs { std.sys.Net } {
+    loop {
+        if c.sent >= c.outbox.len() { return false }
+        let f = std.os.from_raw(fd)
+        let res: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(f, c.outbox, c.sent)
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0 { return true }
+                c.sent += n
+            }
+            .Err(err) => match err.kind {
+                .WouldBlock => return true,
+                _ => return false,
+            }
+        }
+    }
+}
+
+fn queue_reply(mut c: Conn, resp: Response) {
+    c.outbox.push_str(std.json.encode(resp))
+    c.outbox.push_byte('\n')
+}
+
+/// Reads until a whole line is in the inbox: 0 blocked, 1 line ready, 2 ended or failed, 3 too large.
+fn read_into(fd: i32, mut c: Conn) -> u8 needs { std.sys.Net } {
+    loop {
+        let nl = std.bytes.find_byte(c.inbox.view_of(), 0, c.inbox.len(), '\n')
+        if nl < c.inbox.len() { return 1 }
+        if c.inbox.len() > MAX_REQUEST { return 3 }
+        let f = std.os.from_raw(fd)
+        let res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(f, mut c.inbox, 8192)
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(0) => return 2,
+            .Ok(_) => continue,
+            .Err(err) => match err.kind {
+                .WouldBlock => return 0,
+                _ => return 2,
+            }
+        }
+    }
+}
+
+fn allowed_peer(me: Option<u32>, fd: i32) -> bool needs { std.sys.Unix } {
+    match me {
+        .None => false,
+        .Some(uid) => {
+            let f = std.os.from_raw(fd)
+            let peer = try { std.sys.Unix.peer(f)?.uid() } catch { std.sys.IoError { .. } => 999_999 }
+            let _ = std.os.into_raw(move f)
+            peer == uid
+        }
+    }
+}
+
+fn accept_all(mut st: State, mut poll: std.sys.Poller, listener_raw: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Unix } {
+    loop {
+        let l = std.os.from_raw(listener_raw)
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(l)?) } catch { std.sys.IoError { .. } => .None }
+        let _ = std.os.into_raw(move l)
+        match next {
+            .None => break,
+            .Some(client) => {
+                let raw = std.os.into_raw(move client)
+                if !allowed_peer(st.own_uid, raw) {
+                    close_fd(raw)
+                    continue
+                }
+                let f = std.os.from_raw(raw)
+                let blocked: Option<std.sys.IoError> = try {
+                    std.sys.Net.set_nonblocking(f, true)?
+                    .None
+                } catch { err => .Some(err) }
+                let _ = std.os.into_raw(move f)
+                if blocked is .Some(_) {
+                    close_fd(raw)
+                    continue
+                }
+                if watch(mut poll, raw, std.sys.Interest.of(.Readable)) {
+                    st.conns.insert(raw, Conn { inbox: std.bytes.Bytes.with_capacity(1024), outbox: std.bytes.Bytes.with_capacity(256), sent: 0, reading: true, pending: false })
+                } else {
+                    close_fd(raw)
+                }
+            }
+        }
+    }
+}
+
+/// Answers `fd` from the main thread (a read, or a change that is now on disk) and closes it
+/// once the answer has gone out.
+fn reply_conn(mut st: State, mut poll: std.sys.Poller, fd: i32, resp: Response) needs { std.sys.Poll, std.sys.Net } {
+    let held = st.conns.remove(fd)
+    let .Some(c) = held else { return }
+    c.pending = false
+    queue_reply(mut c, resp)
+    let blocked = flush_conn(fd, mut c)
+    if blocked {
+        let _ = watch(mut poll, fd, std.sys.Interest.of(.Writable))
+        st.conns.insert(fd, move c)
+    } else {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        close_fd(fd)
+    }
+}
+
+/// One connection had something to read or room to write.
+priv fn on_client(mut st: State, mut poll: std.sys.Poller, jobs: std.sync.Sink<WriteJob>, done: std.sync.Channel<SyncReport>, fd: i32, writable: bool, dead: bool)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Random }
+{
+    let _ = writable
+    if !st.conns.contains(fd) { return }
+    let held = st.conns.remove(fd)
+    let .Some(c) = held else { return }
+    if c.pending {
+        st.conns.insert(fd, move c)
+        return
+    }
+    if dead {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        close_fd(fd)
+        return
+    }
+    let open = true
+    if c.reading {
+        let step = read_into(fd, mut c)
+        if step == 1 {
+            let raw = c.inbox.view_of()
+            let nl = std.bytes.find_byte(raw, 0, raw.len(), '\n')
+            let line: str = match try std.bytes.to_str(raw[0..nl]) {
+                .Ok(valid) => valid
+                .Err(_) => ""
+            }
+            c.reading = false
+            match st.handle(jobs, fd, line) {
+                .Some(resp) => queue_reply(mut c, resp),
+                .None => c.pending = true,
+            }
+        } else if step == 0 {
+            let _ = watch(mut poll, fd, std.sys.Interest.of(.Readable))
+        } else {
+            open = false
+        }
+    }
+    if open && c.pending {
+        st.conns.insert(fd, move c)
+        return
+    }
+    if open && !c.reading {
+        if c.outbox.len() > 0 && c.sent < c.outbox.len() {
+            let blocked = flush_conn(fd, mut c)
+            if blocked {
+                let _ = watch(mut poll, fd, std.sys.Interest.of(.Writable))
+                st.conns.insert(fd, move c)
+                return
+            }
+        }
+        let was_stop = match st.stop_fd {
+            .Some(sf) => sf == fd
+            .None => false
+        }
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        close_fd(fd)
+        if was_stop { st.stopping = true }
+        return
+    }
+    if open {
+        st.conns.insert(fd, move c)
+    } else {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        close_fd(fd)
+    }
+}
+
+/// The log could not be written: nothing waiting is confirmed, and the daemon stops.
+fn fail_pending(mut st: State, mut poll: std.sys.Poller, why: str) needs { std.sys.Poll, std.sys.Net } {
+    let msg = "the log could not be written to disk: $why. Nothing was confirmed."
+    let waiting = std.mem.replace(mut st.pending, std.VecDeque.new())
+    st.pending_ids.clear()
+    st.pending_reqs.clear()
+    st.pending_alias.clear()
+    loop {
+        match std.VecDeque.pop_front(mut waiting) {
+            .Some(p) => {
+                if p.conn >= 0 { reply_conn(mut st, mut poll, p.conn, refusal("internal", msg)) }
+            }
+            .None => break,
+        }
+    }
+    st.stopping = true
+}
+
+/// Takes what the writer thread reported: everything up to `end` is on disk, so those changes are
+/// applied and answered.
+fn drain_done(mut st: State, mut poll: std.sys.Poller, done: std.sync.Channel<SyncReport>) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let report = match done.try_recv() {
+            .Ok(r) => r,
+            .Err(_) => break,
+        }
+        if !report.error.is_empty() {
+            fail_pending(mut st, mut poll, report.error)
+            continue
+        }
+        st.synced_end = report.end
+        loop {
+            match st.pending.front() {
+                .Some(head) => {
+                    if head.end > st.synced_end { break }
+                }
+                .None => break,
+            }
+            match std.VecDeque.pop_front(mut st.pending) {
+                .Some(p) => {
+                    let fd = p.conn
+                    let resp = st.apply_done(p, report.compacted, report.end)
+                    if fd >= 0 { reply_conn(mut st, mut poll, fd, resp) }
+                }
+                .None => break,
+            }
+        }
+    }
+}
+
+fn serve_loop(mut st: State, mut poll: std.sys.Poller, jobs: std.sync.Sink<WriteJob>, done: std.sync.Channel<SyncReport>, listener_raw: i32)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Random }
+{
+    let ready: Vec<std.sys.PollEvent> = []
+    ready.reserve(std.sys.POLL_BATCH)
+    while !st.stopping {
+        let failed: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .None)?
+            .None
+        } catch { err => .Some(err) }
+        if failed is .Some(_) { break }
+        for i in 0..ready.len() {
+            let raw = ready[i].token.raw
+            let writable = ready[i].writable
+            let dead = ready[i].hangup || ready[i].error
+            if raw == TOKEN_LISTENER {
+                accept_all(mut st, mut poll, listener_raw)
+            } else if raw == TOKEN_WAKER {
+                drain_done(mut st, mut poll, done)
+            } else if raw >= TOKEN_CLIENT_BASE {
+                let fd = (raw - TOKEN_CLIENT_BASE).to_i32()
+                on_client(mut st, mut poll, jobs, done, fd, writable, dead)
+            }
+        }
+    }
+    let open: Vec<i32> = []
+    for k in st.conns.keys_view() { open.push(k) }
+    for fd in open {
+        let held = st.conns.remove(fd)
+        match held {
+            .Some(_) => {
+                std.sys.Poll.deregister(mut poll, fd) ?? ()
+                close_fd(fd)
+            }
+            .None => ()
+        }
+    }
+}
+
+// ---- the writer thread
+
+/// Writes `bytes` and waits for the disk to confirm them. The failure text, or `.None`.
+fn write_sync(fd: std.os.Fd, bytes: [u8]) -> Option<str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        .None
+    } catch { err => .Some("$err") }
+}
+
+/// Owns the log file for the life of the daemon. Takes batches of lines, writes them, syncs, and
+/// reports how far the log is durable; a compact job replaces the whole file atomically.
+pub fn writer_loop(log_path: str, jobs: std.sync.Channel<WriteJob>, done: std.sync.Sink<SyncReport>, wake: std.sys.Waker) needs { std.sys.Fs } {
+    writer_serve(jobs, done, wake, log_path)
+}
+
+/// Opens the log for appending, writes `bytes` and waits for the disk to confirm them. The
+/// failure text, or `.None`. The file is opened per batch: an open costs far less than the sync.
+fn append_sync(path: str, bytes: [u8]) -> Option<str> needs { std.sys.Fs } {
+    match try std.sys.Fs.open(path, std.sys.OpenHow.Append) {
+        .Ok(fd) => {
+            defer std.sys.Fs.close_quiet(move fd)
+            write_sync(fd, bytes)
+        }
+        .Err(err) => .Some("$err")
+    }
+}
+
+fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.len,
+        .Err(_) => 0,
+    }
+}
+
+fn writer_serve(jobs: std.sync.Channel<WriteJob>, done: std.sync.Sink<SyncReport>, wake: std.sys.Waker, log_path: str) needs { std.sys.Fs } {
+    let written = file_size(log_path)
+    let running = true
+    while running {
+        let first = jobs.recv() catch { std.sync.ChannelClosed { .. } => break }
+        let batch: Vec<WriteJob> = [first]
+        loop {
+            match jobs.try_recv() {
+                .Ok(j) => batch.push(j),
+                .Err(_) => break,
+            }
+        }
+        let compact = batch[0].compact
+        if compact {
+            let text = batch[0].text.clone()
+            let failed: Option<str> = try {
+                std.sys.Fs.write_durable(log_path, std.bytes.of_str(text), std.os.SyncMode.Stable)?
+                .None
+            } catch { err => .Some("$err") }
+            match failed {
+                .None => {
+                    written = file_size(log_path)
+                    let _ = done.send(SyncReport { end: written, error: "", compacted: true })
+                    wake.wake()
+                }
+                .Some(why) => {
+                    let _ = done.send(SyncReport { end: written, error: why, compacted: false })
+                    wake.wake()
+                    running = false
+                }
+            }
+        } else {
+            let out = std.bytes.Bytes.with_capacity(4096)
+            for j in batch {
+                out.push_str(j.text)
+                out.push_byte('\n')
+            }
+            match append_sync(log_path, out.view_of()) {
+                .None => {
+                    written += out.len()
+                    let _ = done.send(SyncReport { end: written, error: "", compacted: false })
+                    wake.wake()
+                }
+                .Some(why) => {
+                    let _ = done.send(SyncReport { end: written, error: why, compacted: false })
+                    wake.wake()
+                    running = false
+                }
+            }
+        }
+    }
+}
+
+// ---- starting up
+
+fn daemon_main(home: str) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    ensure_home(home)?
+    let lock = match std.sys.Fs.try_lock_path(lock_path(home))? {
+        .Some(l) => l,
+        .None => return 3,
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    let sock = socket_path(home)
+    std.sys.Fs.remove(sock) ?? ()
+    let listener = std.sys.Unix.listen_with_mode(sock, 64, 0o600)?
+    let listener_raw = std.os.into_raw(move listener)
+    defer std.sys.Net.close_quiet(std.os.from_raw(listener_raw))
+    defer std.sys.Fs.remove(sock)?
+    let lf = std.os.from_raw(listener_raw)
+    let nb: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(lf, true)?
+        .None
+    } catch { err => .Some(err) }
+    let _ = std.os.into_raw(move lf)
+    if nb is .Some(err) { fail err }
+    let lp = log_path(home)
+    if !(std.sys.Fs.exists(lp) ?? false) {
+        match try std.sys.Fs.open(lp, std.sys.OpenHow.ReadWriteCreate) {
+            .Ok(f) => std.sys.Fs.close_quiet(move f),
+            .Err(_) => ()
+        }
+    }
+    let st = State.new(home)
+    let reader = LogReader.open(lp)?
+    loop {
+        match reader.next() {
+            .Some(rec) => st.apply_record(move rec),
+            .None => break,
+        }
+    }
+    let stats = reader.finish(lp)?
+    st.damaged = stats.damaged
+    st.written_end = stats.good_len
+    st.synced_end = stats.good_len
+    st.started_ns = std.sys.Clock.now()
+    st.started = std.time.format_rfc3339(std.sys.Clock.wall())
+    let (a, b) = std.sys.Unix.pair()?
+    let own = try { std.sys.Unix.peer(a)?.uid() } catch { std.sys.IoError { .. } => 0 }
+    std.sys.Net.close_quiet(move a)
+    std.sys.Net.close_quiet(move b)
+    st.own_uid = .Some(own)
+    let poll = std.sys.Poll.open()?
+    let waker = poll.waker(std.sys.Token { raw: TOKEN_WAKER })?
+    defer std.sys.Waker.release(move waker)
+    std.sys.Poll.register(mut poll, listener_raw, std.sys.Token { raw: TOKEN_LISTENER }, std.sys.Interest.of(.Readable))?
+    let jobs: std.sync.Channel<WriteJob> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move jobs)
+    let jobs_sink = jobs.sink()
+    defer std.sync.Sink.release(move jobs_sink)
+    let done: std.sync.Channel<SyncReport> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move done)
+    let done_sink = done.sink()
+    defer std.sync.Sink.release(move done_sink)
+    let wake_writer = waker.share()
+    defer std.sys.Waker.release(move wake_writer)
+    let path_for_writer = lp.clone()
+    scope {
+        let writer = fork { writer_loop(path_for_writer, jobs, done_sink, wake_writer) }
+        serve_loop(mut st, mut poll, jobs_sink, done, listener_raw)
+        std.sync.Sink.close(jobs_sink)
+        std.tasks.Task.join_ok(move writer)
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    0
+}
+
+/// The `hemory daemon` command: runs until asked to stop, or exits 3 when one is already running.
+pub fn run_daemon() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } {
+    let home = match home_dir() {
+        .Some(h) => h,
+        .None => {
+            std.sys.Stdio.eprintln("hemory daemon: neither HEMORY_HOME nor HOME is set")
+            return 1
+        }
+    }
+    try {
+        daemon_main(home)?
+    } catch {
+        std.sys.IoError { kind: _, path } => {
+            std.sys.Stdio.eprintln("hemory daemon: io error at ${path}")
+            1
+        }
+    }
+}

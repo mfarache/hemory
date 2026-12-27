@@ -1,0 +1,87 @@
+/// Splits text into lowercase search tokens: words, with `camelCase`, `snake_case`, paths and
+/// letter/digit runs broken apart, so a query matches however it is spelled.
+namespace memory
+
+/// Appends the tokens of `text` to `out`.
+pub fn tokenize(text: str, mut out: Vec<str>) {
+    let cur = ""
+    // 0: nothing, 1: lower or digit, 2: upper
+    let prev: u8 = 0
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b < 0x80 {
+            let upper = b >= 'A' && b <= 'Z'
+            let lower = b >= 'a' && b <= 'z'
+            let digit = b >= '0' && b <= '9'
+            if upper || lower || digit {
+                let cls: u8 = if upper { 2 } else { 1 }
+                if prev == 1 && cls == 2 {
+                    if cur.len() > 0 {
+                        out.push(cur)
+                        cur = ""
+                    }
+                }
+                cur.push_byte((b | 32) & 127)
+                prev = cls
+            } else if cur.len() > 0 {
+                out.push(cur)
+                cur = ""
+                prev = 0
+            } else {
+                prev = 0
+            }
+            i += 1
+        } else {
+            let d = std.text.decode_char(text, i)
+            let c = d.c
+            if std.text.is_alphanumeric(c) {
+                let lowered = std.text.lower_char(c)
+                let cls: u8 = if c == lowered { 1 } else { 2 }
+                if prev == 1 && cls == 2 {
+                    if cur.len() > 0 {
+                        out.push(cur)
+                        cur = ""
+                    }
+                }
+                std.text.push_char(mut cur, lowered)
+                prev = cls
+            } else if cur.len() > 0 {
+                out.push(cur)
+                cur = ""
+                prev = 0
+            } else {
+                prev = 0
+            }
+            i += d.len
+        }
+    }
+    if cur.len() > 0 { out.push(cur) }
+}
+
+const STOPWORDS: [str; 46] = [
+    "a", "an", "and", "are", "as", "at", "be", "but", "by", "do", "does", "for", "from", "has", "have", "how",
+    "i", "if", "in", "into", "is", "it", "its", "of", "on", "or", "that", "the", "their", "then", "there",
+    "these", "this", "to", "was", "we", "were", "what", "when", "where", "which", "who", "why", "will", "with",
+    "you",
+]
+
+/// Words too common to tell memories apart. Dropped from queries, never from the index.
+pub fn is_stopword(token: str) -> bool {
+    for word in STOPWORDS {
+        if word == token { return true }
+    }
+    false
+}
+
+/// The search terms of a query: tokenized, stopwords and duplicates removed.
+pub fn query_terms(query: str) -> Vec<str> {
+    let raw: Vec<str> = []
+    tokenize(query, mut raw)
+    let terms: Vec<str> = []
+    for t in raw {
+        if !is_stopword(t) && !terms.contains(t) { terms.push(t.clone()) }
+    }
+    terms
+}

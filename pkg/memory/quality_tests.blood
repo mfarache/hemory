@@ -1,0 +1,92 @@
+/// A fixed set of realistic memories and questions: the right memory should come back in the top
+/// five for at least 90% of the questions.
+namespace memory
+
+priv fn mem(id: str, what: str, why: str, topic: str, kind: str) -> Entry {
+    Entry { id: id.clone(), rev: 1, what: what.clone(), why: why.clone(), kind: kind.clone(), topic: topic.clone(), source: "", scope: "repo:github.com/acme/shop", at: "2026-12-01T00:00:00Z" }
+}
+
+priv fn sample() -> Index {
+    let idx = Index.new()
+    idx.upsert(mem("m1", "Use pnpm for installs, not npm", "CI cache expects pnpm-lock.yaml", "package-manager", "decision"))
+    idx.upsert(mem("m2", "Run tests with scripts/test.sh", "It sets BLOOD_DEV_JIT=0 for the C helpers", "tests", "command"))
+    idx.upsert(mem("m3", "Do not upgrade the Blood compiler past 0.0.24", "The build breaks on 0.0.25", "toolchain", "dead_end"))
+    idx.upsert(mem("m4", "The daemon socket lives in ~/.hemory/daemon.sock", "", "daemon", "fact"))
+    idx.upsert(mem("m5", "Never commit the .env file", "It holds API keys", "secrets", "preference"))
+    idx.upsert(mem("m6", "The staging database is read-only for developers", "", "database", "fact"))
+    idx.upsert(mem("m7", "Deploy to production with make release", "", "deploy", "command"))
+    idx.upsert(mem("m8", "The API rate limit is 100 requests per minute", "", "api", "fact"))
+    idx.upsert(mem("m9", "We use Vitest instead of Jest for unit tests", "", "tests", "decision"))
+    idx.upsert(mem("m10", "Tried upgrading React 18 to 19, the CSS engine broke", "", "frontend", "dead_end"))
+    idx.upsert(mem("m11", "Format code with Prettier before committing", "", "style", "preference"))
+    idx.upsert(mem("m12", "The login flow uses OAuth with PKCE", "", "auth", "fact"))
+    idx.upsert(mem("m13", "Sessions expire after 24 hours", "", "auth", "fact"))
+    idx.upsert(mem("m14", "Use blue-green deployment for the API", "", "deploy", "decision"))
+    idx.upsert(mem("m15", "The CI pipeline runs on GitHub Actions", "", "ci", "fact"))
+    idx.upsert(mem("m16", "Flaky test: test_user_login fails under parallel runs", "", "bug", "bug"))
+    idx.upsert(mem("m17", "Fix for the flaky login test: run it serially with --serial", "", "bug", "command"))
+    idx.upsert(mem("m18", "The Redis cache is flushed on every deploy", "", "cache", "fact"))
+    idx.upsert(mem("m19", "Do not use the legacy v1 import endpoint", "", "api", "dead_end"))
+    idx.upsert(mem("m20", "The project uses TypeScript strict mode", "", "typescript", "fact"))
+    idx.upsert(mem("m21", "Run the linter with npm run lint", "", "lint", "command"))
+    idx.upsert(mem("m22", "The main branch is protected, open a pull request", "", "git", "fact"))
+    idx.upsert(mem("m23", "Squash commits before merging", "", "git", "preference"))
+    idx.upsert(mem("m24", "The mobile app is built with Flutter", "", "mobile", "fact"))
+    idx.upsert(mem("m25", "The search index is rebuilt nightly at 2am", "", "search", "fact"))
+    idx.upsert(mem("m26", "Use cursor-based pagination for list endpoints", "", "api", "decision"))
+    idx.upsert(mem("m27", "The payment service talks to Stripe", "", "payments", "fact"))
+    idx.upsert(mem("m28", "Webhook signatures must be verified with the Stripe signing secret", "", "payments", "fact"))
+    idx.upsert(mem("m29", "The docs site is deployed from the docs folder", "", "docs", "fact"))
+    idx.upsert(mem("m30", "Node version is pinned to 20 in .nvmrc", "", "node", "fact"))
+    idx
+}
+
+test "at least 90% of realistic questions find their memory in the top five" {
+    let idx = sample()
+    let cases: [([str; 2], [str; 2]); 30] = [
+        (["which package manager should I use", ""], ["m1", ""]),
+        (["how do I run the tests", ""], ["m2", ""]),
+        (["can I upgrade the blood compiler", ""], ["m3", ""]),
+        (["where is the daemon socket", ""], ["m4", ""]),
+        (["should I commit the env file", ""], ["m5", ""]),
+        (["staging database permissions", ""], ["m6", ""]),
+        (["how to deploy to production", ""], ["m7", ""]),
+        (["api rate limit", ""], ["m8", ""]),
+        (["vitest or jest for unit tests", ""], ["m9", ""]),
+        (["react 19 upgrade broke", ""], ["m10", ""]),
+        (["prettier formatting", ""], ["m11", ""]),
+        (["oauth pkce login flow", ""], ["m12", ""]),
+        (["when do sessions expire", ""], ["m13", ""]),
+        (["blue-green deployment", ""], ["m14", ""]),
+        (["which CI pipeline provider", ""], ["m15", ""]),
+        (["flaky login test", ""], ["m16", "m17"]),
+        (["how to fix the flaky test", ""], ["m17", ""]),
+        (["redis cache flushed on deploy", ""], ["m18", ""]),
+        (["legacy v1 import endpoint", ""], ["m19", ""]),
+        (["typescript strict mode", ""], ["m20", ""]),
+        (["how to run the linter", ""], ["m21", ""]),
+        (["main branch protected", ""], ["m22", ""]),
+        (["squash commits before merging", ""], ["m23", ""]),
+        (["what is the mobile app built with", ""], ["m24", ""]),
+        (["when is the search index rebuilt", ""], ["m25", ""]),
+        (["pagination for list endpoints", ""], ["m26", ""]),
+        (["which payment provider", ""], ["m27", ""]),
+        (["webhook signature verification", ""], ["m28", ""]),
+        (["docs site deployment", ""], ["m29", ""]),
+        (["node version pinned", ""], ["m30", ""]),
+    ]
+    let hits: u64 = 0
+    for i in 0..cases.len() {
+        let query = cases[i].0[0]
+        let want_a = cases[i].1[0]
+        let want_b = cases[i].1[1]
+        let results = idx.search(query, 5)
+        let found = false
+        for h in results {
+            if h.id == want_a || (!want_b.is_empty() && h.id == want_b) { found = true }
+        }
+        if found { hits += 1 }
+    }
+    // 27 of 30 is 90%.
+    assert hits >= 27
+}

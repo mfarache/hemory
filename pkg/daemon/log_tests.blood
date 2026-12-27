@@ -1,0 +1,88 @@
+namespace daemon
+
+priv fn put_line(id: str, what: str) -> str {
+    let e = memory.Entry { id: id.clone(), rev: 1, what: what.clone(), scope: "repo:test", at: "2026-12-27T00:00:00Z" }
+    encode_line(LogLine { t: "put", req: "r_$id".clone(), e: .Some(e), id: "", rev: .None, from: "", to: "" })
+}
+
+test "the log reads back what it wrote" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "log.jsonl")
+        std.sys.write_text(path, "${put_line("a", "Use pnpm")}\n${put_line("b", "Run tests")}\n")?
+        let reader = LogReader.open(path)?
+        let seen: Vec<str> = []
+        loop {
+            match reader.next() {
+                .Some(rec) => {
+                    if rec.e is .Some(e) { seen.push(e.id.clone()) }
+                }
+                .None => break,
+            }
+        }
+        let stats = reader.finish(path)?
+        assert seen == ["a", "b"]
+        assert stats.records == 2 && stats.damaged == 0
+        assert stats.good_len == stats.total_len
+    }
+}
+
+test "an unfinished last line is left out and truncated" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "log.jsonl")
+        let good = put_line("a", "Use pnpm")
+        std.sys.write_text(path, "$good\n{\"t\":\"put\",\"e\":{\"id\":\"half")?
+        let reader = LogReader.open(path)?
+        let n: u64 = 0
+        loop {
+            match reader.next() {
+                .Some(_) => n += 1
+                .None => break,
+            }
+        }
+        let stats = reader.finish(path)?
+        assert n == 1 && stats.records == 1
+        assert stats.good_len == good.len() + 1
+        assert stats.total_len > stats.good_len
+        assert std.sys.Fs.read(path)?.len() == stats.good_len
+    }
+}
+
+test "a damaged line in the middle is skipped, counted and kept" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "log.jsonl")
+        let text = "${put_line("a", "Use pnpm")}\nnot json at all\n${put_line("b", "Run tests")}\n"
+        std.sys.write_text(path, text)?
+        let reader = LogReader.open(path)?
+        let seen: Vec<str> = []
+        loop {
+            match reader.next() {
+                .Some(rec) => {
+                    if rec.e is .Some(e) { seen.push(e.id.clone()) }
+                }
+                .None => break,
+            }
+        }
+        let stats = reader.finish(path)?
+        assert seen == ["a", "b"]
+        assert stats.records == 2 && stats.damaged == 1
+        assert std.sys.Fs.read(path)?.len() == text.len()
+    }
+}
+
+test "a missing log is an empty one" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "missing.jsonl")
+        let reader = LogReader.open(path)?
+        assert reader.next() is .None
+        let stats = reader.finish(path)?
+        assert stats.records == 0 && stats.good_len == 0 && stats.damaged == 0
+    }
+}

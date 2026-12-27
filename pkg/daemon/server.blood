@@ -1,0 +1,596 @@
+/// The daemon's memory of what is on disk: one index per scope, the log's length, the requests
+/// waiting for their disk sync, and the open connections. One thread touches all of it.
+namespace daemon
+
+pub const JOB_PUT: u8 = 1
+pub const JOB_FORGET: u8 = 2
+pub const JOB_ALIAS: u8 = 3
+pub const JOB_COMPACT: u8 = 4
+
+/// A validated change waiting for the log to be on disk. Applied, and answered, only after the
+/// sync that covers `end` returns.
+struct PendingJob {
+    end: u64
+    conn: i32
+    kind: u8
+    req: str
+    entry: Option<memory.Entry>
+    id: str
+    rev: u64
+    from: str
+    to: str
+}
+
+struct Conn {
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    sent: u64
+    reading: bool
+    pending: bool
+}
+
+/// What one request id did, for a retry that arrives after a restart.
+struct ReqOutcome {
+    id: str
+    rev: u64
+}
+
+/// Everything the daemon holds in RAM.
+pub struct State {
+    home: str
+    log_path: str
+    socket_path: str
+    scope_pos: Map<str, u64>
+    indexes: Vec<memory.Index>
+    scope_of: Map<str, str>
+    reqs: Map<str, ReqOutcome>
+    aliases: Map<str, Vec<str>>
+    pending_ids: Set<str>
+    pending_reqs: Set<str>
+    pending_alias: Set<str>
+    conns: Map<i32, Conn>
+    pending: std.VecDeque<PendingJob>
+    written_end: u64
+    synced_end: u64
+    damaged: u64
+    started_ns: u64
+    started: str
+    stop_fd: Option<i32>
+    stopping: bool
+    own_uid: Option<u32>
+    compacted: u64
+}
+
+pub fn State.new(home: str) -> State {
+    State {
+        home: home.clone(),
+        log_path: log_path(home),
+        socket_path: socket_path(home),
+        scope_pos: Map.new(),
+        indexes: [],
+        scope_of: Map.new(),
+        reqs: Map.new(),
+        aliases: Map.new(),
+        pending_ids: Set.new(),
+        pending_reqs: Set.new(),
+        pending_alias: Set.new(),
+        conns: Map.new(),
+        pending: std.VecDeque.new(),
+        written_end: 0,
+        synced_end: 0,
+        damaged: 0,
+        started_ns: 0,
+        started: "",
+        stop_fd: .None,
+        stopping: false,
+        own_uid: .None,
+        compacted: 0,
+    }
+}
+
+fn now_rfc3339() -> str needs { std.sys.Clock } { std.time.format_rfc3339(std.sys.Clock.wall()) }
+
+/// The position of `scope`'s index, adding an empty one the first time a scope is written to.
+pub fn State.index_for(mut s: State, scope: str) -> u64 {
+    match s.scope_pos.lookup(scope) {
+        .Some(pos) => pos,
+        .None => {
+            let pos = s.indexes.len()
+            s.indexes.push(memory.Index.new())
+            s.scope_pos.insert(scope.clone(), pos)
+            pos
+        }
+    }
+}
+
+/// Applies `entry` to the scope's index. The index leaves its slot while it is borrowed so the
+/// borrow checker sees no alias; nothing else touches the slot meanwhile.
+fn State.upsert_in(mut s: State, scope: str, move entry: memory.Entry) {
+    let pos = s.index_for(scope)
+    let idx = std.mem.replace(mut s.indexes[pos], memory.Index.new())
+    idx.upsert(move entry)
+    let _ = std.mem.replace(mut s.indexes[pos], move idx)
+}
+
+fn State.remove_in(mut s: State, scope: str, id: str) -> bool {
+    match s.scope_pos.lookup(scope) {
+        .Some(pos) => {
+            let idx = std.mem.replace(mut s.indexes[pos], memory.Index.new())
+            let removed = idx.remove(id)
+            let _ = std.mem.replace(mut s.indexes[pos], move idx)
+            removed
+        }
+        .None => false
+    }
+}
+
+fn State.search_in(mut s: State, scope: str, query: str, limit: u64) -> Vec<memory.Hit> {
+    match s.scope_pos.lookup(scope) {
+        .Some(pos) => {
+            let idx = std.mem.replace(mut s.indexes[pos], memory.Index.new())
+            let hits = idx.search(query, limit)
+            let _ = std.mem.replace(mut s.indexes[pos], move idx)
+            hits
+        }
+        .None => []
+    }
+}
+
+fn State.recent_in(mut s: State, scope: str, limit: u64) -> Vec<memory.Hit> {
+    match s.scope_pos.lookup(scope) {
+        .Some(pos) => {
+            let idx = std.mem.replace(mut s.indexes[pos], memory.Index.new())
+            let hits = idx.recent(limit)
+            let _ = std.mem.replace(mut s.indexes[pos], move idx)
+            hits
+        }
+        .None => []
+    }
+}
+
+fn State.similar_in(mut s: State, scope: str, entry: memory.Entry, limit: u64) -> Vec<memory.Hit> {
+    match s.scope_pos.lookup(scope) {
+        .Some(pos) => {
+            let idx = std.mem.replace(mut s.indexes[pos], memory.Index.new())
+            let hits = idx.similar(entry, limit)
+            let _ = std.mem.replace(mut s.indexes[pos], move idx)
+            hits
+        }
+        .None => []
+    }
+}
+
+fn State.entries_in(mut s: State, scope: str) -> Vec<memory.Entry> {
+    match s.scope_pos.lookup(scope) {
+        .Some(pos) => {
+            let idx = std.mem.replace(mut s.indexes[pos], memory.Index.new())
+            let all = idx.entries()
+            let _ = std.mem.replace(mut s.indexes[pos], move idx)
+            all
+        }
+        .None => []
+    }
+}
+
+/// The live entry with `id`, wherever it lives.
+pub fn State.find(mut s: State, id: str) -> Option<memory.Entry> {
+    match s.scope_of.lookup(id) {
+        .Some(scope) => match s.scope_pos.lookup(scope) {
+            .Some(pos) => {
+                let idx = std.mem.replace(mut s.indexes[pos], memory.Index.new())
+                let got = idx.get(id)
+                let _ = std.mem.replace(mut s.indexes[pos], move idx)
+                got
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+/// Up to `limit` other entries in the same scope and global that share words with `entry`.
+fn State.similar_to(mut s: State, scope: str, entry: memory.Entry, limit: u64) -> Vec<memory.Entry> {
+    let hits = s.similar_in(scope, entry, limit + 1)
+    let out: Vec<memory.Entry> = []
+    for h in hits {
+        if h.id == entry.id || out.len() >= limit { continue }
+        if s.find(h.id) is .Some(found) { out.push(found) }
+    }
+    if !memory.is_global(scope) && out.len() < limit {
+        let g = s.similar_in(memory.GLOBAL_SCOPE, entry, limit + 1)
+        for h in g {
+            if h.id == entry.id || out.len() >= limit { continue }
+            if s.find(h.id) is .Some(found) { out.push(found) }
+        }
+    }
+    out
+}
+
+fn alias_known(s: State, target: str, from: str) -> bool {
+    match s.aliases.get_view(target) {
+        .Some(list) => {
+            for a in list {
+                if a == from { return true }
+            }
+            false
+        }
+        .None => false
+    }
+}
+
+/// Records that `from` is another name for `to`, once, without answering anyone. A client that
+/// notices a repo gained a remote after it was named by a local id sends both.
+fn State.note_alias(mut s: State, jobs: std.sync.Sink<WriteJob>, from: str, to: str) {
+    if from.is_empty() || to.is_empty() || from == to { return }
+    if alias_known(s, to, from) || s.pending_alias.contains(from) { return }
+    let rec = LogLine { t: "alias", req: "", e: .None, id: "", rev: .None, from: from.clone(), to: to.clone() }
+    let line = encode_line(rec)
+    s.written_end += line.len() + 1
+    s.pending_alias.insert(from.clone())
+    s.pending.push_back(PendingJob { end: s.written_end, conn: -1, kind: JOB_ALIAS, req: "", entry: .None, id: "", rev: 0, from: from.clone(), to: to.clone() })
+    let _ = jobs.send(WriteJob { conn: -1, compact: false, text: line })
+}
+
+fn add_alias(mut s: State, target: str, from: str) {
+    if alias_known(s, target, from) { return }
+    if s.aliases.contains(target) {
+        let _ = s.aliases.modify(target.clone(), { mut list => list.push(from.clone()) })
+    } else {
+        s.aliases.insert(target.clone(), [from.clone()])
+    }
+}
+
+/// Replays one log line into memory. Used at startup, where nothing is answered.
+pub fn State.apply_record(mut s: State, move rec: LogLine) {
+    if rec.t == "put" {
+        match move rec.e {
+            .Some(entry) => {
+                let scope = entry.scope.clone()
+                let id = entry.id.clone()
+                let rev = entry.rev
+                s.upsert_in(scope, move entry)
+                s.scope_of.insert(id.clone(), scope)
+                if !rec.req.is_empty() { s.reqs.insert(rec.req.clone(), ReqOutcome { id, rev }) }
+            }
+            .None => ()
+        }
+    } else if rec.t == "forget" {
+        match s.scope_of.remove(rec.id.clone()) {
+            .Some(scope) => {
+                let _ = s.remove_in(scope, rec.id)
+            }
+            .None => ()
+        }
+        if !rec.req.is_empty() { s.reqs.insert(rec.req.clone(), ReqOutcome { id: rec.id.clone(), rev: rec.rev ?? 0 }) }
+    } else if rec.t == "alias" {
+        if !rec.from.is_empty() && !rec.to.is_empty() { add_alias(mut s, rec.to, rec.from) }
+    }
+}
+
+fn new_entry_id(s: State) -> str needs { std.sys.Random } {
+    let id = daemon.repo.new_id()
+    if s.scope_of.contains(id) || s.pending_ids.contains(id) { daemon.repo.new_id() } else { id }
+}
+
+/// Reads one request line and either answers it now or queues a change for the writer. `.None`
+/// means the answer comes when the disk sync returns.
+pub fn State.handle(mut s: State, jobs: std.sync.Sink<WriteJob>, fd: i32, line: str) -> Option<Response> needs { std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let req = std.json.decode<Request>(line.trim()) catch { std.json.Bad { .. } => return .Some(refusal("bad_request", "the request is not valid JSON")) }
+    if req.op.is_empty() { return .Some(refusal("bad_request", "the request names no op")) }
+    if req.op != "ping" && req.op != "stop" && req.v != VERSION {
+        return .Some(Response { ok: false, code: "version", error: "the daemon is version ${VERSION}, the client is ${req.v}".clone(), v: VERSION.clone() })
+    }
+    if req.op == "ping" { return .Some(accepted()) }
+    if !req.alias.is_empty() && !req.scope.is_empty() { s.note_alias(jobs, req.alias, req.scope) }
+    if req.op == "stop" {
+        if !s.pending.is_empty() { return .Some(refusal("busy", "writes are being saved; retry the stop")) }
+        s.stop_fd = .Some(fd)
+        return .Some(accepted())
+    }
+    if req.op == "recall" { return .Some(s.recall(req)) }
+    if req.op == "status" { return .Some(s.status()) }
+    if req.op == "remember" { return s.remember(jobs, fd, req) }
+    if req.op == "forget" { return s.forget(jobs, fd, req) }
+    if req.op == "alias" { return s.alias(jobs, fd, req) }
+    if req.op == "compact" { return s.compact(jobs, fd) }
+    .Some(refusal("bad_request", "unknown op `${req.op}`: use remember, recall, forget, status, compact or stop"))
+}
+
+fn State.recall(mut s: State, req: Request) -> Response {
+    if req.scope.is_empty() { return refusal("bad_request", "recall needs a scope") }
+    let limit = if req.limit == 0 { DEFAULT_LIMIT } else { std.num.min(req.limit, MAX_LIMIT) }
+    let query = req.query.clone()
+    let empty_query = memory.query_terms(query).is_empty()
+    let scopes: Vec<str> = [req.scope.clone()]
+    if !req.alias.is_empty() && req.alias != req.scope && !memory.is_global(req.alias) { scopes.push(req.alias.clone()) }
+    if s.aliases.lookup(req.scope) is .Some(list) {
+        for a in list { scopes.push(a.clone()) }
+    }
+    if !memory.is_global(req.scope) { scopes.push(memory.GLOBAL_SCOPE.clone()) }
+    // score, repo before global, id, scope
+    let candidates: Vec<(f64, u8, str, str)> = []
+    for sc in scopes {
+        let rank: u8 = if memory.is_global(sc) { 1 } else { 0 }
+        let hits = if empty_query { s.recent_in(sc, limit) } else { s.search_in(sc, query, limit) }
+        for h in hits { candidates.push((h.score, rank, h.id.clone(), sc.clone())) }
+    }
+    if !empty_query {
+        candidates.sort_by { a, b =>
+            if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { std.text.cmp(a.2, b.2) }
+        }
+    }
+    // A repo entry hides a global one on the same topic, whatever their scores.
+    let repo_topics: Set<str> = Set.new()
+    for c in candidates {
+        if c.1 == 0 {
+            if s.find(c.2) is .Some(e) {
+                if !e.topic.is_empty() { repo_topics.insert(e.topic.clone()) }
+            }
+        }
+    }
+    let out: Vec<RecallItem> = []
+    for c in candidates {
+        if out.len() >= limit { break }
+        if s.find(c.2) is .Some(e) {
+            if c.1 == 1 && !e.topic.is_empty() && repo_topics.contains(e.topic) { continue }
+            out.push(item_of(e, c.0))
+        }
+    }
+    let r = accepted()
+    r.results = out
+    r
+}
+
+fn State.status(mut s: State) -> Response needs { std.sys.Clock, std.sys.Process } {
+    let scopes: Vec<ScopeStat> = []
+    let total: u64 = 0
+    // Scope names and their index positions, in the order the scopes were first written.
+    let names = s.scope_pos.keys_view()
+    let positions = s.scope_pos.values_view()
+    for i in 0..names.len() {
+        let pos = positions[i]
+        let idx = std.mem.replace(mut s.indexes[pos], memory.Index.new())
+        let n = idx.len()
+        let _ = std.mem.replace(mut s.indexes[pos], move idx)
+        if n > 0 {
+            scopes.push(ScopeStat { scope: names[i].clone(), entries: n })
+            total += n
+        }
+    }
+    scopes.sort_by { a, b =>
+        if a.entries > b.entries { .Less } else if a.entries < b.entries { .Greater } else { std.text.cmp(a.scope, b.scope) }
+    }
+    let alias_count: u64 = 0
+    for target in s.aliases.keys_view() {
+        if s.aliases.get_view(target) is .Some(list) { alias_count += list.len() }
+    }
+    let now = std.sys.Clock.now()
+    let r = accepted()
+    r.entries = .Some(total)
+    r.scopes = scopes
+    r.daemon_pid = .Some(std.sys.Process.pid())
+    r.started = s.started.clone()
+    r.uptime_s = .Some(if now > s.started_ns { (now - s.started_ns) / 1_000_000_000 } else { 0 })
+    r.log_bytes = .Some(s.written_end)
+    r.damaged_lines = .Some(s.damaged)
+    r.pending = .Some(s.pending.len())
+    r.aliases = .Some(alias_count)
+    r.home = s.home.clone()
+    r.log_path = s.log_path.clone()
+    r.socket_path = s.socket_path.clone()
+    r
+}
+
+fn State.remember(mut s: State, jobs: std.sync.Sink<WriteJob>, fd: i32, req: Request) -> Option<Response> needs { std.sys.Clock, std.sys.Random } {
+    let req_id = req.req.clone()
+    if req_id.is_empty() { return .Some(refusal("bad_request", "remember needs a request id")) }
+    if s.reqs.lookup(req_id) is .Some(out) {
+        let r = accepted()
+        r.id = out.id.clone()
+        r.rev = .Some(out.rev)
+        r.entry = s.find(out.id)
+        return .Some(r)
+    }
+    if s.pending_reqs.contains(req_id) { return .Some(refusal("busy", "this request is already being saved; retry")) }
+    let replacing = !req.replaces.is_empty()
+    let base = memory.Entry { id: "", rev: 0, what: "", why: "", kind: "fact", topic: "", source: "", scope: "", at: "", agent: "", session: "" }
+    if replacing {
+        let .Some(parsed) = memory.parse_reference(req.replaces) else { return .Some(refusal("bad_request", "replaces must be ID@REV, like a1b2c3d4@2")) }
+        let rid = parsed.0
+        let rrev = parsed.1
+        if s.pending_ids.contains(rid) { return .Some(refusal("busy", "memory ${rid} is being changed right now; retry")) }
+        match s.find(rid) {
+            .Some(old) => {
+                if old.rev != rrev {
+                    return .Some(refusal("conflict", "memory ${rid} is at revision ${old.rev}, not ${rrev}; recall it again, then replace ${rid}@${old.rev}"))
+                }
+                base = old
+            }
+            .None => return .Some(refusal("not_found", "no memory with id ${rid}; recall to find the one to replace")),
+        }
+    } else {
+        if req.scope.is_empty() { return .Some(refusal("bad_request", "remember needs a scope")) }
+        if !memory.is_global(req.scope) && !req.scope.starts_with("repo:") {
+            return .Some(refusal("bad_request", "scope must be global or repo:<id>, not ${req.scope}"))
+        }
+        base.scope = req.scope.clone()
+    }
+    if req.what is .Some(v) { base.what = v.clone() }
+    if req.why is .Some(v) { base.why = v.clone() }
+    if req.kind is .Some(v) {
+        match memory.Kind.parse(v) {
+            .Some(k) => base.kind = memory.Kind.as_str(k),
+            .None => return .Some(refusal("bad_request", "kind must be one of decision, preference, fact, command, bug, dead_end")),
+        }
+    }
+    match req.topic {
+        .Some(v) => base.topic = v.trim().clone()
+        .None => ()
+    }
+    match req.source {
+        .Some(v) => base.source = v.trim().clone()
+        .None => ()
+    }
+    if !req.agent.is_empty() { base.agent = req.agent.trim().clone() }
+    if !req.session.is_empty() { base.session = req.session.trim().clone() }
+    base.what = base.what.trim().clone()
+    if base.what.is_empty() { return .Some(refusal("bad_request", "what is empty: say what should be remembered")) }
+    if base.what.len() > memory.MAX_TEXT { return .Some(refusal("bad_request", "what is longer than ${memory.MAX_TEXT} bytes")) }
+    if base.why.len() > memory.MAX_TEXT { return .Some(refusal("bad_request", "why is longer than ${memory.MAX_TEXT} bytes")) }
+    if base.topic.len() > memory.MAX_LABEL || base.source.len() > memory.MAX_LABEL || base.agent.len() > memory.MAX_LABEL || base.session.len() > memory.MAX_LABEL {
+        return .Some(refusal("bad_request", "topic, source, agent and session must be at most ${memory.MAX_LABEL} bytes each"))
+    }
+    if memory.entry_secret(base) is .Some(hit) {
+        return .Some(refusal("secret", "refused: the ${hit.0} looks like ${hit.1}. Never store passwords or keys in memory; keep them in the environment or a secret manager."))
+    }
+    if replacing {
+        base.rev += 1
+    } else {
+        base.id = new_entry_id(s)
+        base.rev = 1
+    }
+    base.at = now_rfc3339()
+    let eid = base.id.clone()
+    let rec = LogLine { t: "put", req: req_id.clone(), e: .Some(base.clone()), id: "", rev: .None, from: "", to: "" }
+    let line = encode_line(rec)
+    s.written_end += line.len() + 1
+    s.pending_ids.insert(eid.clone())
+    s.pending_reqs.insert(req_id.clone())
+    s.pending.push_back(PendingJob { end: s.written_end, conn: fd, kind: JOB_PUT, req: req_id, entry: .Some(base), id: "", rev: 0, from: "", to: "" })
+    match jobs.send(WriteJob { conn: fd, compact: false, text: line }) {
+        .Ok(_) => .None
+        .Err(_) => .Some(refusal("internal", "the daemon's writer is not running; the save was not confirmed")),
+    }
+}
+
+fn State.forget(mut s: State, jobs: std.sync.Sink<WriteJob>, fd: i32, req: Request) -> Option<Response> {
+    let req_id = req.req.clone()
+    if req_id.is_empty() { return .Some(refusal("bad_request", "forget needs a request id")) }
+    if s.reqs.lookup(req_id) is .Some(out) {
+        let r = accepted()
+        r.id = out.id.clone()
+        r.rev = .Some(out.rev)
+        return .Some(r)
+    }
+    if s.pending_reqs.contains(req_id) { return .Some(refusal("busy", "this request is already being saved; retry")) }
+    let id = req.id.clone()
+    if id.is_empty() { return .Some(refusal("bad_request", "forget needs the id of a memory")) }
+    if s.pending_ids.contains(id) { return .Some(refusal("busy", "memory ${id} is being changed right now; retry")) }
+    match s.find(id) {
+        .Some(old) => {
+            if old.rev != req.rev {
+                return .Some(refusal("conflict", "memory ${id} is at revision ${old.rev}, not ${req.rev}; recall it again, then forget ${id}@${old.rev}"))
+            }
+            let new_rev = old.rev + 1
+            let rec = LogLine { t: "forget", req: req_id.clone(), e: .None, id: id.clone(), rev: .Some(new_rev), from: "", to: "" }
+            let line = encode_line(rec)
+            s.written_end += line.len() + 1
+            s.pending_ids.insert(id.clone())
+            s.pending_reqs.insert(req_id.clone())
+            s.pending.push_back(PendingJob { end: s.written_end, conn: fd, kind: JOB_FORGET, req: req_id, entry: .None, id, rev: new_rev, from: "", to: "" })
+            match jobs.send(WriteJob { conn: fd, compact: false, text: line }) {
+                .Ok(_) => .None
+                .Err(_) => .Some(refusal("internal", "the daemon's writer is not running; the forget was not confirmed")),
+            }
+        }
+        .None => .Some(refusal("not_found", "no memory with id ${id}; it may already be forgotten")),
+    }
+}
+
+fn State.alias(mut s: State, jobs: std.sync.Sink<WriteJob>, fd: i32, req: Request) -> Option<Response> {
+    if req.scope.is_empty() || req.alias.is_empty() { return .Some(refusal("bad_request", "alias needs scope and alias")) }
+    let to = req.scope.clone()
+    let from = req.alias.clone()
+    if from == to || alias_known(s, to, from) { return .Some(accepted()) }
+    if s.pending_alias.contains(from) { return .Some(refusal("busy", "the alias is being saved; retry")) }
+    let rec = LogLine { t: "alias", req: req.req.clone(), e: .None, id: "", rev: .None, from: from.clone(), to: to.clone() }
+    let line = encode_line(rec)
+    s.written_end += line.len() + 1
+    s.pending_alias.insert(from.clone())
+    s.pending.push_back(PendingJob { end: s.written_end, conn: fd, kind: JOB_ALIAS, req: req.req.clone(), entry: .None, id: "", rev: 0, from, to })
+    match jobs.send(WriteJob { conn: fd, compact: false, text: line }) {
+        .Ok(_) => .None
+        .Err(_) => .Some(refusal("internal", "the daemon's writer is not running; the alias was not confirmed")),
+    }
+}
+
+fn State.compact(mut s: State, jobs: std.sync.Sink<WriteJob>, fd: i32) -> Option<Response> {
+    if !s.pending.is_empty() { return .Some(refusal("busy", "writes are being saved; retry compact")) }
+    let out = std.bytes.Bytes.with_capacity(65_536)
+    let targets = s.aliases.keys_view()
+    for i in 0..targets.len() {
+        let target = targets[i].clone()
+        if s.aliases.get_view(target) is .Some(list) {
+            for from in list {
+                let rec = LogLine { t: "alias", req: "", e: .None, id: "", rev: .None, from: from.clone(), to: target.clone() }
+                out.push_str(encode_line(rec))
+                out.push_byte('\n')
+            }
+        }
+    }
+    let names = s.scope_pos.keys_view()
+    for i in 0..names.len() {
+        let scope = names[i].clone()
+        let all = s.entries_in(scope)
+        for e in all {
+            let rec = LogLine { t: "put", req: "", e: .Some(e.clone()), id: "", rev: .None, from: "", to: "" }
+            out.push_str(encode_line(rec))
+            out.push_byte('\n')
+        }
+    }
+    let text = std.bytes.to_str(out.view_of()) catch { std.Malformed { .. } => return .Some(refusal("internal", "the compacted log is not valid text")) }
+    s.pending.push_back(PendingJob { end: 0, conn: fd, kind: JOB_COMPACT, req: "", entry: .None, id: "", rev: 0, from: "", to: "" })
+    match jobs.send(WriteJob { conn: fd, compact: true, text }) {
+        .Ok(_) => .None
+        .Err(_) => .Some(refusal("internal", "the daemon's writer is not running; nothing was compacted")),
+    }
+}
+
+/// Applies a change whose bytes are on disk and builds the answer for its client.
+pub fn State.apply_done(mut s: State, p: PendingJob, compacted: bool, end: u64) -> Response {
+    if p.kind == JOB_PUT {
+        let e: memory.Entry = (p.entry.clone() ?? memory.Entry { id: "", rev: 0, what: "", scope: "", at: "" })
+        let scope = e.scope.clone()
+        let id = e.id.clone()
+        let rev = e.rev
+        let similar = s.similar_to(scope, e, SIMILAR_LIMIT)
+        s.upsert_in(scope, move e.clone())
+        s.scope_of.insert(id.clone(), scope)
+        if !p.req.is_empty() { s.reqs.insert(p.req.clone(), ReqOutcome { id: id.clone(), rev }) }
+        s.pending_ids.remove(id.clone())
+        s.pending_reqs.remove(p.req.clone())
+        let r = accepted()
+        r.id = id
+        r.rev = .Some(rev)
+        r.entry = .Some(e)
+        r.similar = similar
+        r
+    } else if p.kind == JOB_FORGET {
+        match s.scope_of.remove(p.id.clone()) {
+            .Some(scope) => {
+                let _ = s.remove_in(scope, p.id)
+            }
+            .None => ()
+        }
+        if !p.req.is_empty() { s.reqs.insert(p.req.clone(), ReqOutcome { id: p.id.clone(), rev: p.rev }) }
+        s.pending_ids.remove(p.id.clone())
+        s.pending_reqs.remove(p.req.clone())
+        let r = accepted()
+        r.id = p.id.clone()
+        r.rev = .Some(p.rev)
+        r
+    } else if p.kind == JOB_ALIAS {
+        add_alias(mut s, p.to, p.from)
+        s.pending_alias.remove(p.from.clone())
+        accepted()
+    } else {
+        s.damaged = 0
+        s.compacted += 1
+        s.written_end = end
+        s.synced_end = end
+        let r = accepted()
+        r.compacted = .Some(true)
+        r.log_bytes = .Some(end)
+        r
+    }
+}

@@ -1,0 +1,37 @@
+namespace memory
+
+test "kind parses its names" {
+    assert Kind.parse("decision") is .Some(.Decision)
+    assert Kind.parse(" PREF ") is .Some(.Preference)
+    assert Kind.parse("dead-end") is .Some(.DeadEnd)
+    assert Kind.parse("dead end") is .Some(.DeadEnd)
+    assert Kind.parse("dead_end") is .Some(.DeadEnd)
+    assert Kind.parse("nonsense").is_none()
+    for name in KINDS {
+        let k = Kind.parse(name) ?? fail std.NotFound {}
+        assert Kind.as_str(k) == name
+    }
+}
+
+test "entry round-trips through JSON with short empty fields omitted" {
+    let e = Entry { id: "a1b2c3d4", rev: 2, what: "Use pnpm", why: "CI expects it", kind: "decision", topic: "package-manager", source: "", scope: "repo:github.com/a/b", at: "2026-12-27T10:00:00Z", agent: "Devin", session: "" }
+    let text = std.json.encode(e)
+    assert text.contains("\"id\":\"a1b2c3d4\"")
+    assert !text.contains("\"source\"")
+    assert !text.contains("\"session\"")
+    let back = std.json.decode<Entry>(text) ?? fail std.NotFound {}
+    assert back.id == e.id && back.rev == 2 && back.what == e.what && back.why == e.why
+    assert back.kind == "decision" && back.topic == "package-manager" && back.scope == e.scope
+    assert back.agent == "Devin" && back.source == "" && back.session == ""
+}
+
+test "references parse and format" {
+    let e = Entry { id: "abc", rev: 7, what: "x", scope: "global", at: "" }
+    assert e.reference() == "abc@7"
+    let parsed = parse_reference("abc@7") ?? fail std.NotFound {}
+    assert parsed.0 == "abc" && parsed.1 == 7
+    assert parse_reference("abc").is_none()
+    assert parse_reference("abc@x").is_none()
+    assert parse_reference("@3").is_none()
+    assert parse_reference("abc@").is_none()
+}

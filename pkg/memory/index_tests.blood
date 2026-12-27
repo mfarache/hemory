@@ -1,0 +1,95 @@
+namespace memory
+
+priv fn entry(id: str, what: str, why: str) -> Entry {
+    Entry { id: id.clone(), rev: 1, what: what.clone(), why: why.clone(), kind: "fact", topic: "", source: "", scope: "repo:test", at: "2026-12-27T00:00:00Z" }
+}
+
+priv fn make() -> Index {
+    let idx = Index.new()
+    idx.upsert(entry("a", "Use pnpm for installs", "The CI cache expects it"))
+    idx.upsert(entry("b", "Tests run with scripts/test.sh", "It sets BLOOD_DEV_JIT"))
+    idx.upsert(entry("c", "Do not upgrade the compiler past 0.0.24", "Builds break"))
+    idx
+}
+
+test "search ranks the entry that answers the query first" {
+    let idx = make()
+    let hits = idx.search("which package manager installs", 5)
+    assert hits.len() > 0
+    assert hits[0].id == "a"
+    let hits2 = idx.search("tests", 5)
+    assert hits2[0].id == "b"
+    let hits3 = idx.search("compiler upgrade", 5)
+    assert hits3[0].id == "c"
+}
+
+test "search returns nothing for unknown words" {
+    let idx = make()
+    assert idx.search("kubernetes helm chart", 5).is_empty()
+    assert idx.search("", 5).is_empty()
+    assert idx.search("pnpm", 0).is_empty()
+}
+
+test "search matches a prefix when the full word is absent" {
+    let idx = make()
+    let hits = idx.search("install", 5)
+    assert hits.len() > 0
+    assert hits[0].id == "a"
+}
+
+test "replacing an entry keeps its slot and drops old terms" {
+    let idx = make()
+    let e = idx.get("a").unwrap_or(entry("a", "", ""))
+    assert e.what == "Use pnpm for installs"
+    e.what = "Use yarn for installs"
+    e.rev = 2
+    idx.upsert(move e)
+    assert idx.len() == 3
+    assert idx.search("pnpm", 5).is_empty()
+    let hits = idx.search("yarn", 5)
+    assert hits.len() == 1 && hits[0].id == "a"
+    assert idx.revision("a") is .Some(2)
+    let got = idx.get("a").unwrap_or(entry("a", "", ""))
+    assert got.rev == 2 && got.what == "Use yarn for installs"
+}
+
+test "forgetting removes an entry from results and counts" {
+    let idx = make()
+    assert idx.remove("b")
+    assert !idx.remove("b")
+    assert idx.len() == 2
+    assert idx.get("b").is_none()
+    assert idx.revision("b").is_none()
+    assert idx.search("scripts test", 5).is_empty()
+}
+
+test "recent lists newest first" {
+    let idx = make()
+    let r = idx.recent(2)
+    assert r.len() == 2
+    assert r[0].id == "c" && r[1].id == "b"
+}
+
+test "similar finds other entries sharing terms" {
+    let idx = make()
+    let probe = entry("z", "Use pnpm for the install step", "")
+    let s = idx.similar(probe, 3)
+    assert s.len() > 0 && s[0].id == "a"
+}
+
+test "search scales over a few thousand entries and stays deterministic" {
+    let idx = Index.new()
+    for i in 0..3000 {
+        let e = entry("e$i", "Entry number $i about topic${i % 50}", "")
+        e.topic = "topic${i % 50}".clone()
+        idx.upsert(move e)
+    }
+    let a = idx.search("topic7", 5)
+    let b = idx.search("topic7", 5)
+    assert a.len() == 5 && b.len() == 5
+    for i in 0..5 { assert a[i].id == b[i].id }
+    assert idx.remove("e7")
+    let c = idx.search("topic7", 5)
+    assert c.len() == 5
+    for hit in c { assert hit.id != "e7" }
+}

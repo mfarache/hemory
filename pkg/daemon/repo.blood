@@ -1,0 +1,226 @@
+/// Which repository a command runs in, read straight from `.git` so a recall does not wait on a
+/// `git` process. Remote URLs are normalized so clones, worktrees and SSH/HTTPS spellings share
+/// one scope.
+namespace daemon.repo
+
+/// The scope a command works in and, when a repo gained a remote after it was first named by a
+/// local id, the old scope to link to it.
+pub struct Repo {
+    pub scope: str
+    pub alias: str = ""
+    pub root: str = ""
+}
+
+fn trim_slashes(text: str) -> str {
+    let s = text.clone()
+    while s.ends_with("/") { s = s[0..s.len() - 1].clone() }
+    s
+}
+
+fn strip_git_suffix(text: str) -> str {
+    if text.ends_with(".git") && text.len() > 4 { text[0..text.len() - 4].clone() } else { text.clone() }
+}
+
+/// `host/path` with no scheme, credentials, trailing slash or `.git`.
+pub fn normalize_url(raw: str) -> str {
+    let s = trim_slashes(raw.trim())
+    let scheme_at = s.find("://") ?? s.len()
+    if scheme_at < s.len() {
+        let scheme = std.text.lower(s[0..scheme_at].clone())
+        let rest = s[scheme_at + 3..].clone()
+        let slash = rest.find("/") ?? rest.len()
+        let authority = rest[0..slash].clone()
+        let path = if slash < rest.len() { rest[slash + 1..].clone() } else { "" }
+        let host = authority_host(authority)
+        if host.is_empty() || scheme == "file" {
+            let p = strip_git_suffix(trim_slashes(path))
+            return if p.is_empty() { "path:/" } else { "path:/$p" }
+        }
+        let joined = if path.is_empty() { host } else { "$host/$path" }
+        return strip_git_suffix(trim_slashes(joined))
+    }
+    // scp-like: user@host:path
+    let at = s.find("@") ?? s.len()
+    let colon = s.find(":") ?? s.len()
+    if at < colon && colon < s.len() && (s.find("/") ?? s.len()) > colon {
+        let host = std.text.lower(s[at + 1..colon].clone())
+        let path = trim_slashes(s[colon + 1..].clone())
+        let joined = if path.is_empty() { host } else { "$host/$path" }
+        return strip_git_suffix(joined)
+    }
+    if s.starts_with("/") || s.starts_with(".") {
+        let p = strip_git_suffix(trim_slashes(s))
+        return "path:$p"
+    }
+    strip_git_suffix(s)
+}
+
+/// The host part of an authority: credentials dropped, lowercased.
+fn authority_host(authority: str) -> str {
+    let at = authority.find("@") ?? authority.len()
+    let host = if at < authority.len() { authority[at + 1..].clone() } else { authority.clone() }
+    std.text.lower(host)
+}
+
+/// A `--scope` value as a full scope name. `global` stays `global`; URLs and paths are normalized;
+/// anything else is a name as given.
+pub fn scope_of_value(value: str, cwd: str) -> str {
+    let v = value.trim()
+    if v == "global" { return memory.GLOBAL_SCOPE.clone() }
+    if (v.find("://") ?? v.len()) < v.len() || ((v.find("@") ?? v.len()) < v.len() && (v.find(":") ?? v.len()) < v.len()) {
+        return memory.repo_scope(normalize_url(v))
+    }
+    if v.starts_with("/") || v.starts_with(".") {
+        let joined = if v.starts_with("/") { v.clone() } else { std.path.join(cwd, v) }
+        return memory.repo_scope(normalize_url(joined))
+    }
+    memory.repo_scope(strip_git_suffix(trim_slashes(v)))
+}
+
+/// Reads the value of `key` in `section` (lowercased, like `remote "origin"`) from git config text.
+fn config_value(text: str, section: str, key: str) -> Option<str> {
+    let current = ""
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") || t.starts_with(";") { continue }
+        if t.starts_with("[") {
+            let close = t.find("]") ?? t.len()
+            if close > 1 { current = std.text.lower(t[1..close].clone()) }
+            continue
+        }
+        let eq = t.find("=") ?? t.len()
+        if eq == t.len() { continue }
+        let name = std.text.lower(t[0..eq].trim().clone())
+        if current != section || name != key { continue }
+        let raw = t[eq + 1..].trim()
+        let value = unquote(raw)
+        if !value.is_empty() { return .Some(value) }
+    }
+    .None
+}
+
+/// Drops surrounding quotes and any trailing comment outside them.
+fn unquote(raw: str) -> str {
+    if raw.starts_with("\"") {
+        let end = raw.find_from("\"", 1) ?? raw.len()
+        return raw[1..end].clone()
+    }
+    let hash = raw.find(" #") ?? raw.len()
+    let semi = raw.find(" ;") ?? raw.len()
+    raw[0..std.num.min(hash, semi)].trim().clone()
+}
+
+/// Finds the repository directory and its shared git directory by walking up from `start`.
+fn locate_git(start: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let dir = start.clone()
+    loop {
+        let candidate = std.path.join(dir, ".git")
+        if std.sys.Fs.exists(candidate) ?? false {
+            match try std.sys.Fs.stat(candidate) {
+                .Ok(st) => {
+                    if st.kind is std.sys.FileKind.Dir {
+                        return .Some((dir, candidate))
+                    }
+                    let content = std.sys.Fs.read_text(candidate) ?? ""
+                    let trimmed = content.trim()
+                    if trimmed.starts_with("gitdir:") {
+                        let raw = trimmed[8..].trim()
+                        let gitdir = if raw.starts_with("/") { raw.clone() } else { std.path.join(dir, raw) }
+                        let gitdir_norm = std.path.normalize(gitdir)
+                        let common = common_dir(gitdir_norm)
+                        return .Some((dir, common))
+                    }
+                    return .None
+                }
+                .Err(_) => return .None
+            }
+        }
+        let parent = std.path.parent(dir) ?? return .None
+        if parent == dir { return .None }
+        dir = parent
+    }
+}
+
+/// A linked worktree's git directory names the shared one in `commondir`.
+fn common_dir(gitdir: str) -> str needs { std.sys.Fs } {
+    let marker = std.path.join(gitdir, "commondir")
+    if std.sys.Fs.exists(marker) ?? false {
+        let raw = (std.sys.Fs.read_text(marker) ?? "").trim().clone()
+        if !raw.is_empty() {
+            let full = if raw.starts_with("/") { raw } else { std.path.join(gitdir, raw) }
+            return std.path.normalize(full)
+        }
+    }
+    gitdir.clone()
+}
+
+/// A fresh 8-character id.
+pub fn new_id() -> str needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(4) ?? [0u8, 0, 0, 0]
+    let hex = "0123456789abcdef"
+    let out = ""
+    for b in bytes {
+        out.push_byte(hex.byte((b >> 4).to_u64() & 15) & 127)
+        out.push_byte(hex.byte(b.to_u64() & 15) & 127)
+    }
+    out
+}
+
+/// The repository of `start`, with `hemory.scope` in its git config winning over everything.
+pub fn detect(start: str) -> Option<Repo> needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let found = locate_git(start) ?? return .None
+    let (root, common) = found
+    let config = std.sys.Fs.read_text(std.path.join(common, "config")) ?? ""
+    if config_value(config, "hemory", "scope") is .Some(chosen) {
+        return .Some(Repo { scope: scope_of_value(chosen, root), alias: "", root })
+    }
+    let origin = config_value(config, "remote \"origin\"", "url")
+    let known_id = config_value(config, "hemory", "id")
+    if origin is .Some(url) {
+        let scope = memory.repo_scope(normalize_url(url))
+        let alias = if known_id is .Some(id) { memory.repo_scope("local:$id") } else { "" }
+        return .Some(Repo { scope, alias, root })
+    }
+    if known_id is .Some(id) { return .Some(Repo { scope: memory.repo_scope("local:$id"), alias: "", root }) }
+    // First run in a repo with no remote: give it an id stored in its local git config.
+    let id = new_id()
+    let stored = store_local_id(root, common, id)
+    if !stored { return .None }
+    .Some(Repo { scope: memory.repo_scope("local:$id"), alias: "", root })
+}
+
+/// Writes `hemory.id` into the repository's local config, through git when it runs, else by
+/// appending the section.
+fn store_local_id(root: str, common: str, id: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args.push("-C")
+    cmd.args.push(root.clone())
+    cmd.args.push("config")
+    cmd.args.push("--local")
+    cmd.args.push("hemory.id")
+    cmd.args.push(id.clone())
+    let ran = try { std.sys.Process.run(cmd)?; true } catch { std.sys.IoError { .. } => false, std.sys.Nonzero { .. } => false }
+    if ran { return true }
+    let path = std.path.join(common, "config")
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let extra = "\n[hemory]\n\tid = $id\n"
+    std.sys.Fs.write_durable(path, std.bytes.of_str("$text$extra"), std.os.SyncMode.Stable) ?? return false
+    true
+}
+
+/// The scope for a command: `--global`, else `--scope`, else `$HEMORY_SCOPE`, else the repository.
+pub fn resolve(explicit: Option<str>, global: bool, cwd: str) -> Result<Repo, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
+    if global { return .Ok(Repo { scope: memory.GLOBAL_SCOPE.clone(), alias: "", root: "" }) }
+    if explicit is .Some(value) {
+        return .Ok(Repo { scope: scope_of_value(value, cwd), alias: "", root: "" })
+    }
+    if std.sys.Env.var("HEMORY_SCOPE") is .Some(value) {
+        if !value.trim().is_empty() {
+            return .Ok(Repo { scope: scope_of_value(value, cwd), alias: "", root: "" })
+        }
+    }
+    match detect(cwd) {
+        .Some(repo) => .Ok(repo)
+        .None => .Err("not inside a Git repository: run from one, or pass --scope NAME (or --global)"),
+    }
+}

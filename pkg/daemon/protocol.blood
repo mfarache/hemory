@@ -1,0 +1,124 @@
+/// What the client and the daemon say to each other, one JSON object per line, and what the log
+/// holds. The wire and the log are plain JSON on purpose.
+namespace daemon
+
+/// This build's version. A client and a daemon must agree, or the old daemon is replaced.
+pub const VERSION: str = "0.1.0"
+
+pub const DEFAULT_LIMIT: u64 = 5
+pub const MAX_LIMIT: u64 = 50
+pub const MAX_REQUEST: u64 = 131_072
+/// Duplicate hints returned with a save.
+pub const SIMILAR_LIMIT: u64 = 3
+
+/// One request. Fields that only some ops use are omitted when empty.
+@derive(std.Json)
+pub struct Request {
+    pub v: str = ""
+    pub op: str = ""
+    @std.Json(omit_empty) pub req: str = ""
+    @std.Json(omit_empty) pub what: Option<str> = .None
+    @std.Json(omit_empty) pub why: Option<str> = .None
+    @std.Json(omit_empty) pub kind: Option<str> = .None
+    @std.Json(omit_empty) pub topic: Option<str> = .None
+    @std.Json(omit_empty) pub source: Option<str> = .None
+    @std.Json(omit_empty) pub replaces: str = ""
+    @std.Json(omit_empty) pub scope: str = ""
+    @std.Json(omit_empty) pub alias: str = ""
+    @std.Json(omit_empty) pub query: str = ""
+    pub limit: u64 = 0
+    @std.Json(omit_empty) pub id: str = ""
+    pub rev: u64 = 0
+    @std.Json(omit_empty) pub agent: str = ""
+    @std.Json(omit_empty) pub session: str = ""
+}
+
+/// One answer. `ok` is always present; everything else is omitted when it says nothing.
+@derive(std.Json)
+pub struct Response {
+    pub ok: bool = true
+    @std.Json(omit_empty) pub code: str = ""
+    @std.Json(omit_empty) pub error: str = ""
+    pub v: str = ""
+    @std.Json(omit_empty) pub entry: Option<memory.Entry> = .None
+    @std.Json(omit_empty) pub similar: Vec<memory.Entry> = []
+    @std.Json(omit_empty) pub id: str = ""
+    @std.Json(omit_empty) pub rev: Option<u64> = .None
+    @std.Json(omit_empty) pub results: Vec<RecallItem> = []
+    @std.Json(omit_empty) pub entries: Option<u64> = .None
+    @std.Json(omit_empty) pub scopes: Vec<ScopeStat> = []
+    @std.Json(omit_empty) pub daemon_pid: Option<u32> = .None
+    @std.Json(omit_empty) pub started: str = ""
+    @std.Json(omit_empty) pub uptime_s: Option<u64> = .None
+    @std.Json(omit_empty) pub log_bytes: Option<u64> = .None
+    @std.Json(omit_empty) pub damaged_lines: Option<u64> = .None
+    @std.Json(omit_empty) pub pending: Option<u64> = .None
+    @std.Json(omit_empty) pub aliases: Option<u64> = .None
+    @std.Json(omit_empty) pub home: str = ""
+    @std.Json(omit_empty) pub log_path: str = ""
+    @std.Json(omit_empty) pub socket_path: str = ""
+    @std.Json(omit_empty) pub compacted: Option<bool> = .None
+}
+
+/// One recalled memory with its score.
+@derive(std.Json)
+pub struct RecallItem {
+    pub id: str
+    pub rev: u64
+    pub what: str
+    @std.Json(omit_empty) pub why: str = ""
+    pub kind: str = "fact"
+    @std.Json(omit_empty) pub topic: str = ""
+    @std.Json(omit_empty) pub source: str = ""
+    pub scope: str
+    pub at: str
+    @std.Json(omit_empty) pub agent: str = ""
+    @std.Json(omit_empty) pub session: str = ""
+    pub score: f64 = 0.0
+}
+
+/// How many memories one scope holds.
+@derive(std.Json)
+pub struct ScopeStat {
+    pub scope: str
+    pub entries: u64
+}
+
+/// One line of the log. `t` is `put`, `forget` or `alias`.
+@derive(std.Json)
+pub struct LogLine {
+    pub t: str
+    @std.Json(omit_empty) pub req: str = ""
+    @std.Json(omit_empty) pub e: Option<memory.Entry> = .None
+    @std.Json(omit_empty) pub id: str = ""
+    @std.Json(omit_empty) pub rev: Option<u64> = .None
+    @std.Json(omit_empty) pub from: str = ""
+    @std.Json(omit_empty) pub to: str = ""
+}
+
+/// Turns a memory into the response item recall returns.
+pub fn item_of(e: memory.Entry, score: f64) -> RecallItem {
+    RecallItem { id: e.id.clone(), rev: e.rev, what: e.what.clone(), why: e.why.clone(), kind: e.kind.clone(), topic: e.topic.clone(), source: e.source.clone(), scope: e.scope.clone(), at: e.at.clone(), agent: e.agent.clone(), session: e.session.clone(), score }
+}
+
+/// An error response.
+pub fn refusal(code: str, message: str) -> Response {
+    Response { ok: false, code: code.clone(), error: message.clone(), v: VERSION.clone() }
+}
+
+/// A plain success response.
+pub fn accepted() -> Response { Response { ok: true, v: VERSION.clone() } }
+
+/// A change for the writer thread: one log line, or the whole compacted log.
+pub struct WriteJob {
+    pub conn: i32,
+    pub compact: bool,
+    pub text: str,
+}
+
+/// What the writer thread reports after a sync: how many bytes of the log are on disk, or why not.
+pub struct SyncReport {
+    pub end: u64,
+    pub error: str = "",
+    pub compacted: bool = false,
+}
