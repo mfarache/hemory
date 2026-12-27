@@ -104,7 +104,8 @@ either. What each layer does:
   `scripts/install.sh` to `~/.agents/skills` and `~/.claude/skills`, which Devin, Copilot CLI and
   OpenCode read) teaches *how* to use memory well. The agent loads it when its description looks
   relevant — *if* it does. Cheapest in context: only the name and description sit in the prompt
-  until then. Needs `hemory` on `PATH`.
+  until then. Needs `hemory` on `PATH`. Once this repository is public, the standard installer
+  also finds it: `npx skills add <owner>/hemory --skill hemory` (add `-g` for every project).
 - **The MCP server** ([`docs/mcp.md`](docs/mcp.md)) exposes `remember`, `recall`, `forget` as
   tools. For apps without a shell, or whose sandbox blocks the CLI or `~/.hemory`. Costs a few
   hundred tokens of tool definitions where those load up front. Same caveat: exposure is not use.
