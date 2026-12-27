@@ -10,15 +10,9 @@ A memory is one fact, decision, preference, command, bug or dead end: **what**, 
 where it came from, when, which project it belongs to, and which revision it is. Memories belong to
 a repository, or to `global` for preferences about you and facts about this machine.
 
-<a href="https://raw.githubusercontent.com/mfarache/hemory/main/docs/hemory.mp4">
-  <picture>
-    <source media="(prefers-reduced-motion: reduce)" srcset="docs/hemory-cover.jpg">
-    <img src="docs/hemory-preview.gif" alt="Hemory dashboard: 115,464 memories and counting, 277 ms cold start, 470 µs · 7.8 ms recall p50/p99, 82 MB resident. Click to play the one-minute film with sound." width="800">
-  </picture>
-</a>
+https://github.com/user-attachments/assets/baa3f7fa-4c8a-410d-979e-fc0de24565c6
 
-<sub>The film: why this project exists and how fast it is, in one minute, with sound
-([video file](docs/hemory.mp4)). The numbers on screen are measured on this Mac
+<sub>The film: why this project exists and how fast it is, in one minute, with sound. The numbers on screen are measured on this Mac
 ([benchmarks](#benchmarks)); the film itself is generated, not a screen recording — every frame is
 drawn with [Bloodshot](https://github.com/anomalyco/bloodshot), the code-first film studio by
 [Dax Raad](https://x.com/thdxr).</sub>
