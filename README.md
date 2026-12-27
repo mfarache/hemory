@@ -147,6 +147,38 @@ Search quality: `pkg/memory/quality_tests.blood` runs 30 realistic questions ove
 dependencies" may miss "Use pnpm for installs"); semantic search is the next thing to try if that
 matters.
 
+### Versus Memorix (same machine, same session)
+
+[Memorix](https://github.com/AVIDS2/memorix) is the closest public alternative: local-first memory
+for coding agents over MCP, in TypeScript on SQLite (BM25 full-text here; its optional embedding
+mode was off). These rows feed it the same corpus shape `hemory bench` generates — a skewed
+20,000-word vocabulary, 20 words per memory — through its own SDK (`createMemoryClient`,
+`quality: 'fast'`). Hemory's numbers are socket round trips; memorix's are *in-process* calls —
+the fastest path each has.
+
+| at 100,000 memories | hemory | memorix 2.6.0 |
+|---|---|---|
+| recall p50 / p99 | 272 µs / 7.6 ms | 12.8 ms / 112 ms |
+| broad query p50 / p99 | — | 143 ms / 275 ms |
+| cold start on existing store | 374 ms | 339 ms |
+| store per record | 5–7 ms (full disk sync) | 1.9 ms |
+| resident memory | 83 MB | ~250 MB |
+| on disk | ~25 MB | 177 MB |
+| whole-command call | 5.2 ms | ~3.0 s |
+
+What is and is not comparable:
+
+- The latency gap is architectural: hemory's daemon holds the whole index in RAM and answers over
+  a socket; memorix queries SQLite per call. That is also why memorix's memory stays flat — it
+  pays latency where hemory pays RAM.
+- Memorix's cheaper store is not a like-for-like durability comparison: hemory's 5–7 ms is a
+  confirmed `F_FULLFSYNC` on every save; a WAL write can confirm without that.
+- Memorix is a much bigger product — bi-temporal validity, supersede chains, team features, 21
+  client integrations, a TUI. Hemory is deliberately a primitive; if you need those features they
+  matter more than microseconds.
+- Memorix's own benchmark reports similar retrieval numbers on Windows (p50 ~3.8 ms specific,
+  ~15 ms broad over 1,000 records), so this run sits in the expected range.
+
 ## Crash test
 
 `scripts/crash_test.sh` starts 20 clients at once (exactly one daemon survives), then 10 writers
