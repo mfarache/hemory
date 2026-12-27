@@ -13,8 +13,9 @@ a repository, or to `global` for preferences about you and facts about this mach
 ## Quick start
 
 ```sh
-scripts/build.sh                         # writes target/release/hemory (needs Blood 0.0.24, Clang 16+)
-export PATH="$PWD/target/release:$PATH"  # or copy hemory into ~/.local/bin
+scripts/install.sh                       # builds and installs the binary and the agent skill
+                                         # (or: scripts/build.sh writes target/release/hemory)
+export PATH="$PWD/target/release:$PATH"  # if you skipped the installer
 
 cd ~/code/some-project
 hemory remember "Use pnpm for installs" --why "CI cache expects pnpm-lock.yaml" \
@@ -94,11 +95,29 @@ Kinds: `decision`, `preference`, `fact`, `command`, `bug`, `dead_end` (default `
 
 ## For agents
 
-- [`docs/agent-instructions.md`](docs/agent-instructions.md): a short block to paste into
-  `AGENTS.md`, `CLAUDE.md` or the equivalent.
-- [`docs/mcp.md`](docs/mcp.md): MCP setup for Devin, GitHub Copilot CLI and OpenCode.
-- [`docs/hooks.md`](docs/hooks.md): automatic recall at session start for Copilot CLI and OpenCode,
-  and what does not work yet.
+**Read this before wiring it up: the tools do not make an agent use memory.** Neither the skill
+nor MCP guarantees a recall ever happens — the agent still has to decide memory is relevant, and
+it cannot recall what it does not know it forgot. Saving is a judgement call no tool can make
+either. What each layer does:
+
+- **The skill** ([`skills/hemory/SKILL.md`](skills/hemory/SKILL.md), installed by
+  `scripts/install.sh` to `~/.agents/skills` and `~/.claude/skills`, which Devin, Copilot CLI and
+  OpenCode read) teaches *how* to use memory well. The agent loads it when its description looks
+  relevant — *if* it does. Cheapest in context: only the name and description sit in the prompt
+  until then. Needs `hemory` on `PATH`.
+- **The MCP server** ([`docs/mcp.md`](docs/mcp.md)) exposes `remember`, `recall`, `forget` as
+  tools. For apps without a shell, or whose sandbox blocks the CLI or `~/.hemory`. Costs a few
+  hundred tokens of tool definitions where those load up front. Same caveat: exposure is not use.
+- **The standing instruction** ([`docs/agent-instructions.md`](docs/agent-instructions.md)) pasted
+  into `AGENTS.md`/`CLAUDE.md` is always in context — the only layer that is. This is what makes
+  recall likely.
+- **A hook** ([`docs/hooks.md`](docs/hooks.md)) makes recall *automatic* at session start — the
+  strongest trigger, where the client supports it. It still cannot force saves.
+
+So the honest setup is skill **or** MCP for the how, plus the instruction or a hook for the when.
+Verified end-to-end: a fresh session given the skill recalled memories saved earlier. Not
+verified: that agents spontaneously reach for it — that varies by client and model, and is the
+part to watch.
 
 ## Benchmarks
 

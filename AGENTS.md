@@ -24,7 +24,8 @@ fetches `mcp`, `mcp.stdio` and `jsonrpc` (pinned in `package.lock`).
 | `pkg/daemon` | Log lines and reader, repo detection, wire protocol, daemon state and handlers, the poll loop and writer thread, the client | `protocol.blood`, `server.blood`, `serve.blood` |
 | `pkg/hemory` | `main` (argument parsing, commands), `mcp.blood` (MCP tools), `bench.blood` | `main.blood` |
 
-`docs/` holds what agents paste into their own configs; keep it in step with the commands.
+`docs/` holds what agents paste into their own configs, and `skills/hemory/SKILL.md` is the skill
+`scripts/install.sh` installs; keep both in step with the commands.
 
 ## How it fits together
 

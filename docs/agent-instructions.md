@@ -4,6 +4,10 @@ Paste this into `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md` or t
 is written for an agent that has the `hemory` command on its `PATH` (or the MCP tools from
 [`mcp.md`](mcp.md)).
 
+This block matters more than it looks: it is the only layer that is always in the agent's context.
+Skills and MCP tools teach an agent *how* to use memory but only reach it when the agent decides
+to load them — this text is what tells it *to* check.
+
 ```markdown
 ## Memory (hemory)
 
