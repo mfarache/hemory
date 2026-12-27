@@ -10,6 +10,14 @@ A memory is one fact, decision, preference, command, bug or dead end: **what**, 
 where it came from, when, which project it belongs to, and which revision it is. Memories belong to
 a repository, or to `global` for preferences about you and facts about this machine.
 
+<video src="docs/hemory.mp4" controls muted></video>
+
+<sub>The film: why this project exists and how fast it is, in one minute, with sound
+([video file](docs/hemory.mp4)). The numbers on screen are measured on this Mac
+([benchmarks](#benchmarks)); the film itself is generated, not a screen recording — every frame is
+drawn with [Bloodshot](https://github.com/anomalyco/bloodshot), the code-first film studio by
+[Dax Raad](https://x.com/thdxr).</sub>
+
 ## Quick start
 
 ```sh
