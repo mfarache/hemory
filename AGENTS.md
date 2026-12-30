@@ -10,6 +10,7 @@ binary, `hemory`, is the command line, the MCP server and the daemon. Read
 |---|---|
 | While editing one package | `blood check pkg/memory` (or `pkg/daemon`, `pkg/hemory`) and `blood test pkg/memory` |
 | Before you say you are done | `scripts/test.sh` (`blood check` + `blood test`), `blood lint`, `scripts/build.sh` |
+| Supply-chain scan | `scripts/scan.sh` (needs `blood-scanner` in `~/.blood/bin`; accepted findings live in `blood-scanner-baseline.toml`) |
 | Under load | `scripts/crash_test.sh` (needs `jq`; starts daemons under `HEMORY_HOME` temp dirs) |
 | Speed | `scripts/bench.sh` or `target/release/hemory bench --entries 100000 --samples 200` |
 

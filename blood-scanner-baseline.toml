@@ -1,0 +1,52 @@
+# Findings accepted for HOL Blood Scanner. Every entry keeps its effect on the
+# score; it only stops the finding from failing a run. Remove an entry when the
+# code behind it changes.
+
+[[suppress]]
+rule = "HARDCODED_SECRET"
+path = "pkg/memory/secrets_tests.blood"
+reason = "Synthetic secret shapes that test the looks_secret detector itself"
+owner = "hemory"
+expires = "2027-12-30"
+
+[[suppress]]
+rule = "HARDCODED_SECRET"
+path = "pkg/daemon/server_tests.blood"
+reason = "Synthetic secret shape used to test that the daemon refuses to store secrets"
+owner = "hemory"
+expires = "2027-12-30"
+
+[[suppress]]
+rule = "PROCESS_EXEC"
+path = "pkg/daemon/client.blood"
+reason = "Starts the daemon detached when it cannot connect; documented behavior"
+owner = "hemory"
+expires = "2027-12-30"
+
+[[suppress]]
+rule = "PROCESS_EXEC"
+path = "pkg/daemon/repo.blood"
+reason = "Spawns git only to write a new hemory.id; the hot path reads .git/config directly"
+owner = "hemory"
+expires = "2027-12-30"
+
+[[suppress]]
+rule = "PROCESS_EXEC"
+path = "pkg/hemory/bench.blood"
+reason = "Benchmark harness starts daemon processes on purpose"
+owner = "hemory"
+expires = "2027-12-30"
+
+[[suppress]]
+rule = "PROCESS_EXEC"
+path = "pkg/daemon/repo_tests.blood"
+reason = "Test code exercising the git fallback"
+owner = "hemory"
+expires = "2027-12-30"
+
+[[suppress]]
+rule = "FFI_SELF"
+path = "pkg/hemory/package.blood"
+reason = "The hemory binary is native code by design; pkg/memory stays pure"
+owner = "hemory"
+expires = "2027-12-30"
